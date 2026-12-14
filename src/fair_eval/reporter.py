@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+
+from fair_eval.config import BenchmarkConfig, EvalConfig, ModelSpec, effective_thinking
+from fair_eval.io_utils import atomic_write_json, atomic_write_text
+
+_TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+
+
+def _read_json_optional(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+def _as_float(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _collect_pair_artifacts(
+    model_spec: ModelSpec,
+    thinking: str | None,
+    eval_cfg: EvalConfig,
+    output_dir: Path,
+) -> tuple[dict[str, Any], float | None, float | None, bool, float | None]:
+    """Read run, verify, and judge artifacts for a single (model, eval) pair."""
+    meta_dir = output_dir / model_spec.slug / eval_cfg.slug / ".fair-eval"
+    run_data = _read_json_optional(meta_dir / "run.json")
+    verify_data = _read_json_optional(meta_dir / "verify.json")
+    judge_data = _read_json_optional(meta_dir / "judge.json")
+
+    run_status = str(run_data.get("status", "missing")) if run_data else "missing"
+    run_error = run_data.get("error") if run_data else None
+    duration = _as_float(run_data.get("duration_sec")) if run_data else None
+    cost = _as_float(run_data.get("cost_usd")) if run_data else None
+
+    v_passed = bool(verify_data and verify_data.get("passed"))
+    verify_errors = (verify_data.get("summary_errors") or []) if verify_data else []
+    j_score = _as_float(judge_data.get("weighted_total")) if judge_data else None
+
+    html_links: list[dict[str, str]] = []
+    screenshots: list[dict[str, str]] = []
+    if verify_data:
+        for page in verify_data.get("pages") or []:
+            rel_html = page.get("path")
+            if rel_html:
+                html_links.append(
+                    {
+                        "label": rel_html,
+                        "href": f"../{model_spec.slug}/{eval_cfg.slug}/{rel_html}",
+                    }
+                )
+            for kind, shot_rel in (page.get("screenshots") or {}).items():
+                screenshots.append(
+                    {
+                        "label": f"{rel_html} ({kind})",
+                        "href": f"../{model_spec.slug}/{eval_cfg.slug}/{shot_rel}",
+                    }
+                )
+
+    entry = {
+        "model_slug": model_spec.slug,
+        "model_id": model_spec.model,
+        "thinking": thinking,
+        "run_status": run_status,
+        "run_error": run_error,
+        "verify_passed": v_passed,
+        "verify_errors": verify_errors,
+        "judge_score": j_score,
+        "scores": (judge_data.get("scores") or []) if judge_data else [],
+        "overall_comment": (judge_data.get("overall_comment") or "") if judge_data else "",
+        "html_links": html_links,
+        "screenshots": screenshots,
+    }
+    return entry, duration, cost, v_passed, j_score
+
+
+def _aggregate_results(
+    config: BenchmarkConfig,
+    selected_models: list[ModelSpec],
+    evals: list[EvalConfig],
+    output_dir: Path,
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Aggregate per-model leaderboard rows and per-eval comparison entries."""
+    leaderboard: list[dict[str, Any]] = []
+    by_eval: dict[str, list[dict[str, Any]]] = {ev.slug: [] for ev in evals}
+
+    for model_spec in selected_models:
+        thinking = effective_thinking(model_spec, config.defaults)
+        eval_scores: dict[str, float | None] = {}
+        valid_scores: list[float] = []
+        verify_passed = 0
+        total_duration = 0.0
+        total_cost: float | None = None
+
+        for ev in evals:
+            entry, duration, cost, v_passed, j_score = _collect_pair_artifacts(
+                model_spec, thinking, ev, output_dir
+            )
+            if duration is not None:
+                total_duration += duration
+            if cost is not None:
+                total_cost = (total_cost or 0.0) + cost
+            if v_passed:
+                verify_passed += 1
+            eval_scores[ev.slug] = j_score
+            if j_score is not None:
+                valid_scores.append(j_score)
+            by_eval[ev.slug].append(entry)
+
+        avg_score = round(sum(valid_scores) / len(valid_scores), 2) if valid_scores else None
+        score_per_dollar = (
+            round(avg_score / total_cost, 2)
+            if avg_score is not None and total_cost is not None and total_cost > 0
+            else None
+        )
+        leaderboard.append(
+            {
+                "model_slug": model_spec.slug,
+                "model_id": model_spec.model,
+                "thinking": thinking,
+                "avg_score": avg_score,
+                "eval_scores": eval_scores,
+                "verify_passed": verify_passed,
+                "eval_total": len(evals),
+                "total_duration_sec": round(total_duration, 2),
+                "total_cost_usd": round(total_cost, 6) if total_cost is not None else None,
+                "score_per_dollar": score_per_dollar,
+            }
+        )
+
+    leaderboard.sort(
+        key=lambda r: (
+            r["avg_score"] is not None,
+            r["avg_score"] if r["avg_score"] is not None else -1.0,
+            r["verify_passed"],
+        ),
+        reverse=True,
+    )
+    for items in by_eval.values():
+        items.sort(
+            key=lambda x: (
+                x["judge_score"] is not None,
+                x["judge_score"] if x["judge_score"] is not None else -1.0,
+            ),
+            reverse=True,
+        )
+    return leaderboard, by_eval
+
+
+def _build_markdown(
+    generated_at: str,
+    config: BenchmarkConfig,
+    evals: list[EvalConfig],
+    leaderboard: list[dict[str, Any]],
+    by_eval: dict[str, list[dict[str, Any]]],
+) -> str:
+    """Render the Markdown leaderboard and failure/anomaly summary."""
+    headers = [
+        "Rank",
+        "Model",
+        "Thinking",
+        "Avg Score",
+        *[e.slug for e in evals],
+        "Verify",
+        "Time (s)",
+        "Cost ($)",
+        "Score/$",
+    ]
+    md_lines = [
+        "# fair-eval Leaderboard",
+        "",
+        f"- Generated: `{generated_at}`",
+        f"- Judge: `{config.judge.model}` (thinking: `{config.judge.thinking}`)",
+        "",
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for idx, row in enumerate(leaderboard, start=1):
+        avg_s = f"{row['avg_score']:.2f}" if row["avg_score"] is not None else "N/A"
+        cost_s = f"${row['total_cost_usd']:.4f}" if row["total_cost_usd"] is not None else "N/A"
+        spd_s = f"{row['score_per_dollar']:.1f}" if row["score_per_dollar"] is not None else "N/A"
+        ev_cells = [
+            f"{row['eval_scores'][e.slug]:.1f}"
+            if row["eval_scores"].get(e.slug) is not None
+            else "N/A"
+            for e in evals
+        ]
+        cols = [
+            str(idx),
+            row["model_slug"],
+            str(row["thinking"] or "default"),
+            avg_s,
+            *ev_cells,
+            f"{row['verify_passed']}/{row['eval_total']}",
+            f"{row['total_duration_sec']:.1f}",
+            cost_s,
+            spd_s,
+        ]
+        md_lines.append("| " + " | ".join(cols) + " |")
+
+    md_lines.extend(["", "## Failures & Anomalies", ""])
+    anomalies: list[str] = []
+    for ev_slug, items in by_eval.items():
+        for item in items:
+            if item["run_status"] != "ok" or not item["verify_passed"]:
+                errors = item["verify_errors"] or (
+                    [item["run_error"]] if item["run_error"] else []
+                )
+                anomalies.append(
+                    f"- `{item['model_slug']}` / `{ev_slug}`: run=`{item['run_status']}` "
+                    f"verify_passed=`{item['verify_passed']}` "
+                    f"errors={errors}"
+                )
+    md_lines.extend(anomalies if anomalies else ["- None"])
+    return "\n".join(md_lines) + "\n"
+
+
+def _compute_chart_points(
+    leaderboard: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], float]:
+    """Compute Quality vs. Cost SVG scatter coordinates."""
+    costs = [
+        r["total_cost_usd"]
+        for r in leaderboard
+        if r["total_cost_usd"] is not None and r["avg_score"] is not None
+    ]
+    max_cost = max(costs) if costs and max(costs) > 0 else 1.0
+    chart_points: list[dict[str, Any]] = []
+    for r in leaderboard:
+        if r["avg_score"] is not None and r["total_cost_usd"] is not None:
+            px = 60.0 + (r["total_cost_usd"] / max_cost) * 660.0
+            py = 250.0 - (r["avg_score"] / 100.0) * 230.0
+            chart_points.append(
+                {
+                    "label": r["model_slug"],
+                    "score": r["avg_score"],
+                    "cost": r["total_cost_usd"],
+                    "x": round(px, 1),
+                    "y": round(py, 1),
+                }
+            )
+    return chart_points, max_cost
+
+
+def generate_reports(
+    config: BenchmarkConfig,
+    evals: list[EvalConfig],
+    output_dir: Path,
+    models: list[ModelSpec] | None = None,
+) -> tuple[Path, Path, Path]:
+    """Aggregate run/verify/judge artifacts into summary.json, leaderboard.md, and report.html."""
+    reports_dir = output_dir / "_reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    selected_models = models if models is not None else config.models
+
+    leaderboard, by_eval = _aggregate_results(config, selected_models, evals, output_dir)
+    generated_at = datetime.now(UTC).astimezone().isoformat()
+
+    summary = {
+        "schema_version": 1,
+        "generated_at": generated_at,
+        "judge": config.judge.model_dump(),
+        "evals": [ev.slug for ev in evals],
+        "leaderboard": leaderboard,
+        "by_eval": by_eval,
+    }
+    summary_path = reports_dir / "summary.json"
+    atomic_write_json(summary_path, summary)
+
+    md_path = reports_dir / "leaderboard.md"
+    atomic_write_text(md_path, _build_markdown(generated_at, config, evals, leaderboard, by_eval))
+
+    chart_points, max_cost = _compute_chart_points(leaderboard)
+    env = Environment(
+        loader=FileSystemLoader(str(_TEMPLATES_DIR)),
+        autoescape=select_autoescape(["html", "j2"]),
+    )
+    template = env.get_template("report.html.j2")
+    html_content = template.render(
+        generated_at=generated_at,
+        judge_model=config.judge.model,
+        judge_thinking=config.judge.thinking,
+        evals=evals,
+        leaderboard=leaderboard,
+        by_eval=by_eval,
+        chart_points=chart_points,
+        chart_max_cost=max_cost,
+    )
+    html_path = reports_dir / "report.html"
+    atomic_write_text(html_path, html_content)
+    return summary_path, md_path, html_path

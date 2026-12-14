@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>fair-eval Benchmark Report</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #2563eb;
+      --ok: #15803d;
+      --warn: #b45309;
+      --err: #b91c1c;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+    header { background: #0f172a; color: #f8fafc; padding: 24px 32px; }
+    header h1 { margin: 0 0 4px; font-size: 22px; }
+    header p { margin: 0; color: #cbd5e1; font-size: 13px; }
+    main { max-width: 1400px; margin: 24px auto; padding: 0 24px 48px; }
+    section { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 20px; margin-bottom: 24px; }
+    h2 { margin-top: 0; font-size: 18px; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+    th { background: #f1f5f9; font-weight: 600; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .badge-ok { background: #dcfce7; color: var(--ok); }
+    .badge-err { background: #fee2e2; color: var(--err); }
+    .badge-warn { background: #fef3c7; color: var(--warn); }
+    .tabs { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+    .tab-btn { border: 1px solid var(--border); background: #f8fafc; padding: 8px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; }
+    .tab-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .eval-pane { display: none; }
+    .eval-pane.active { display: block; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 16px; }
+    .card { border: 1px solid var(--border); border-radius: 10px; padding: 14px; background: #fff; }
+    .card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 10px; }
+    .shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin: 10px 0; }
+    .shot img { width: 100%; height: 110px; object-fit: cover; border: 1px solid var(--border); border-radius: 6px; cursor: zoom-in; display: block; }
+    .shot span { font-size: 11px; color: var(--muted); }
+    .links { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+    .links a { font-size: 12px; color: var(--accent); text-decoration: none; border: 1px solid #bfdbfe; padding: 3px 8px; border-radius: 6px; background: #eff6ff; }
+    details { margin-top: 8px; font-size: 13px; }
+    summary { cursor: pointer; font-weight: 600; color: var(--muted); }
+    .bar-row { display: grid; grid-template-columns: 120px 1fr 48px; align-items: center; gap: 8px; margin: 4px 0; font-size: 12px; }
+    .bar-bg { background: #e2e8f0; height: 8px; border-radius: 4px; overflow: hidden; }
+    .bar-fill { background: var(--accent); height: 100%; }
+    #modal { display: none; position: fixed; inset: 0; background: rgba(15,23,42,0.82); z-index: 100; align-items: center; justify-content: center; padding: 24px; }
+    #modal img { max-width: 95vw; max-height: 92vh; border-radius: 8px; background: #fff; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>fair-eval Benchmark Report</h1>
+  <p>Generated at {{ generated_at }} · Judge: {{ judge_model }} (thinking: {{ judge_thinking or 'default' }})</p>
+</header>
+<main>
+  <section>
+    <h2>Leaderboard</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Rank</th>
+          <th>Model Slug</th>
+          <th>Thinking</th>
+          <th>Avg Score</th>
+          {% for ev in evals %}<th>{{ ev.slug }}</th>{% endfor %}
+          <th>Verify Pass</th>
+          <th>Total Time (s)</th>
+          <th>Total Cost ($)</th>
+          <th>Score / $</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in leaderboard %}
+        <tr>
+          <td>#{{ loop.index }}</td>
+          <td><strong>{{ row.model_slug }}</strong><br><small style="color:var(--muted)">{{ row.model_id }}</small></td>
+          <td>{{ row.thinking or 'default' }}</td>
+          <td><strong>{{ '%.2f'|format(row.avg_score) if row.avg_score is not none else 'N/A' }}</strong></td>
+          {% for ev in evals %}
+            {% set cell = row.eval_scores.get(ev.slug) %}
+            <td>{{ '%.1f'|format(cell) if cell is not none else 'N/A' }}</td>
+          {% endfor %}
+          <td>{{ row.verify_passed }} / {{ row.eval_total }}</td>
+          <td>{{ '%.1f'|format(row.total_duration_sec) }}</td>
+          <td>{{ '$%.4f'|format(row.total_cost_usd) if row.total_cost_usd is not none else 'N/A' }}</td>
+          <td>{{ '%.1f'|format(row.score_per_dollar) if row.score_per_dollar is not none else 'N/A' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Quality vs. Cost</h2>
+    <svg viewBox="0 0 760 300" style="width:100%;max-width:760px;height:auto;border:1px solid var(--border);border-radius:8px;background:#fff">
+      <line x1="60" y1="250" x2="720" y2="250" stroke="#94a3b8" stroke-width="1"/>
+      <line x1="60" y1="20" x2="60" y2="250" stroke="#94a3b8" stroke-width="1"/>
+      <text x="390" y="285" text-anchor="middle" font-size="12" fill="#475569">Total Cost (USD)</text>
+      <text x="20" y="135" text-anchor="middle" font-size="12" fill="#475569" transform="rotate(-90 20 135)">Average Score (0-100)</text>
+      <text x="52" y="254" text-anchor="end" font-size="11" fill="#64748b">0</text>
+      <text x="52" y="26" text-anchor="end" font-size="11" fill="#64748b">100</text>
+      <text x="60" y="268" text-anchor="middle" font-size="11" fill="#64748b">$0</text>
+      <text x="720" y="268" text-anchor="middle" font-size="11" fill="#64748b">${{ '%.3f'|format(chart_max_cost) }}</text>
+      {% for pt in chart_points %}
+        <circle cx="{{ pt.x }}" cy="{{ pt.y }}" r="6" fill="#2563eb" opacity="0.85">
+          <title>{{ pt.label }}: score={{ '%.1f'|format(pt.score) }}, cost=${{ '%.4f'|format(pt.cost) }}</title>
+        </circle>
+        <text x="{{ pt.x + 9 }}" y="{{ pt.y + 4 }}" font-size="11" fill="#0f172a">{{ pt.label }}</text>
+      {% endfor %}
+    </svg>
+  </section>
+
+  <section>
+    <h2>Visual Comparison Gallery</h2>
+    <div class="tabs">
+      {% for ev in evals %}
+      <button class="tab-btn {% if loop.first %}active{% endif %}" data-slug="{{ ev.slug }}" onclick="selectTab(this.dataset.slug, this)">{{ ev.title }} ({{ ev.slug }})</button>
+      {% endfor %}
+    </div>
+
+    {% for ev in evals %}
+    <div class="eval-pane {% if loop.first %}active{% endif %}" id="pane-{{ ev.slug }}">
+      <div class="grid">
+        {% for item in by_eval[ev.slug] %}
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <strong>{{ item.model_slug }}</strong>
+              <span style="font-size:12px;color:var(--muted)">({{ item.thinking or 'default' }})</span>
+            </div>
+            <div>
+              {% if item.judge_score is not none %}
+                <strong>{{ '%.1f'|format(item.judge_score) }}/100</strong>
+              {% else %}
+                <strong>N/A</strong>
+              {% endif %}
+              {% if item.run_status == 'ok' and item.verify_passed %}
+                <span class="badge badge-ok">PASS</span>
+              {% elif item.run_status != 'ok' %}
+                <span class="badge badge-err">{{ item.run_status }}</span>
+              {% else %}
+                <span class="badge badge-warn">VERIFY FAIL</span>
+              {% endif %}
+            </div>
+          </div>
+
+          <div class="links">
+            {% for link in item.html_links %}
+              <a href="{{ link.href }}" target="_blank" rel="noopener">Open {{ link.label }}</a>
+            {% endfor %}
+          </div>
+
+          <div class="shots">
+            {% for shot in item.screenshots %}
+            <div class="shot">
+              <img src="{{ shot.href }}" alt="{{ shot.label }}" onclick="openModal(this.src)">
+              <span>{{ shot.label }}</span>
+            </div>
+            {% endfor %}
+          </div>
+
+          <details>
+            <summary>Judge Rubric &amp; Diagnostics</summary>
+            {% if item.scores %}
+              {% for sc in item.scores %}
+              <div class="bar-row">
+                <span>{{ sc.criterion_id }} ({{ sc.weight }}%)</span>
+                <div class="bar-bg"><div class="bar-fill" style="width: {{ (sc.score * 10)|round(1) }}%"></div></div>
+                <span>{{ '%.1f'|format(sc.score) }}/10</span>
+              </div>
+              <p style="margin:2px 0 8px;color:var(--muted)">{{ sc.evidence }}</p>
+              {% endfor %}
+            {% endif %}
+            {% if item.overall_comment %}
+              <p><strong>Judge:</strong> {{ item.overall_comment }}</p>
+            {% endif %}
+            {% if item.verify_errors %}
+              <p style="color:var(--err)"><strong>Verify errors:</strong> {{ item.verify_errors | join('; ') }}</p>
+            {% endif %}
+            {% if item.run_error %}
+              <p style="color:var(--err)"><strong>Run error:</strong> {{ item.run_error }}</p>
+            {% endif %}
+          </details>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+    {% endfor %}
+  </section>
+</main>
+<div id="modal" onclick="this.style.display='none'"><img id="modal-img" src="" alt="Preview"></div>
+<script>
+function selectTab(slug, btn) {
+  document.querySelectorAll('.eval-pane').forEach(el => el.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
+  document.getElementById('pane-' + slug).classList.add('active');
+  btn.classList.add('active');
+}
+function openModal(src) {
+  document.getElementById('modal-img').src = src;
+  document.getElementById('modal').style.display = 'flex';
+}
+</script>
+</body>
+</html>
