@@ -326,3 +326,100 @@ async def test_verify_candidate_handles_playwright_timeout_without_crashing(
     verify_json = pair_dir / ".fair-eval" / "verify.json"
     assert verify_json.exists()
     assert json.loads(verify_json.read_text(encoding="utf-8"))["passed"] is False
+
+
+def test_discover_html_files_and_http_server_block_symlinks(tmp_path: Path):
+    import os
+
+    (tmp_path / "good.html").write_text("<h1>Safe</h1>", encoding="utf-8")
+    (tmp_path / ".fair-eval").mkdir()
+    (tmp_path / ".fair-eval" / "run.json").write_text('{"secret": "leaked"}', encoding="utf-8")
+    (tmp_path / ".fair-eval" / "hidden.html").write_text("<h1>Hidden</h1>", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+
+    os.symlink(".fair-eval/run.json", tmp_path / "leak-run.html")
+    os.symlink(".fair-eval/hidden.html", tmp_path / "leak-hidden.html")
+    os.symlink("/etc/passwd", tmp_path / "leak-passwd.html")
+    os.symlink(".fair-eval", tmp_path / "leak-dir")
+    os.symlink("/etc", tmp_path / "leak-etc")
+    os.symlink("/etc/passwd", tmp_path / "sub" / "index.html")
+
+    found = discover_html_files(tmp_path)
+    assert [p.relative_to(tmp_path).as_posix() for p in found] == ["good.html"]
+
+    server, port = start_isolated_http_server(tmp_path)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/good.html") as resp:
+            assert resp.status == 200
+        for blocked_path in (
+            "/leak-run.html",
+            "/leak-hidden.html",
+            "/leak-passwd.html",
+            "/leak-dir/run.json",
+            "/leak-etc/passwd",
+            "/sub/",
+        ):
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}{blocked_path}")
+            assert exc_info.value.code == 404, f"Expected 404 for {blocked_path}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+async def test_verify_data_chart_skips_icon_svg_and_scrolls_below_fold(tmp_path: Path):
+    out_dir = tmp_path / "output"
+    ev = EvalConfig(
+        slug="opencode-go-chart",
+        title="Chart",
+        tools=["read", "write"],
+        verify=VerifyConfig(profile="data_chart", expected_html_count=1),
+        rubric=[RubricItem(id="c", name="C", weight=100, description="Chart")],
+        prompt="chart",
+    )
+
+    pair_dir = out_dir / "icon-scroll-model" / "opencode-go-chart"
+    pair_dir.mkdir(parents=True)
+    _write_run_json(pair_dir, "icon-scroll-model", "opencode-go-chart")
+    (pair_dir / "index.html").write_text(
+        """<!doctype html><html><head><title>Chart</title></head><body>
+<header>
+  <svg id="icon" width="24" height="24"><circle cx="12" cy="12" r="10" fill="#64748b"/></svg>
+  <h1>Intelligence Index vs Cost</h1>
+</header>
+<div style="height: 1200px">Scroll spacer</div>
+<svg id="chart" width="800" height="500" style="border:1px solid #ccc">
+  <circle cx="400" cy="250" r="30" fill="#2563eb"/>
+</svg>
+<div id="tip" style="display:none;">Model A: 72</div>
+<script>
+document.getElementById('chart').addEventListener('mousemove', () => {
+  document.getElementById('tip').style.display = 'block';
+});
+</script></body></html>""",
+        encoding="utf-8",
+    )
+    res, _ = await verify_candidate("icon-scroll-model", ev, out_dir)
+    assert res.passed is True
+    assert res.pages[0].dom_metrics["svg_count"] == 2
+    assert res.pages[0].tooltip_detected is True
+
+    # Below-the-fold chart without any hover effect must still report tooltip_detected=False
+    static_dir = out_dir / "static-scroll-model" / "opencode-go-chart"
+    static_dir.mkdir(parents=True)
+    _write_run_json(static_dir, "static-scroll-model", "opencode-go-chart")
+    (static_dir / "index.html").write_text(
+        """<!doctype html><html><head><title>Static Chart</title></head><body>
+<header>
+  <svg id="icon" width="24" height="24"><circle cx="12" cy="12" r="10" fill="#64748b"/></svg>
+  <h1>Static Chart</h1>
+</header>
+<div style="height: 1200px">Scroll spacer</div>
+<svg id="chart" width="800" height="500" style="border:1px solid #ccc">
+  <circle cx="400" cy="250" r="30" fill="#2563eb"/>
+</svg></body></html>""",
+        encoding="utf-8",
+    )
+    res_static, _ = await verify_candidate("static-scroll-model", ev, out_dir)
+    assert res_static.passed is True
+    assert res_static.pages[0].tooltip_detected is False

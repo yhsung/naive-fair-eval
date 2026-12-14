@@ -457,3 +457,93 @@ time.sleep(30)
     await asyncio.sleep(0.05)
     assert not _is_pid_alive(cancel_pids["parent"])
     assert not _is_pid_alive(cancel_pids["child"])
+
+
+async def test_run_candidate_excludes_symlinks_from_files_created(tmp_path: Path):
+    fake_omp = tmp_path / "omp"
+    fake_omp.write_text(
+        """#!/usr/bin/env python3
+import json, os, pathlib, sys
+cwd = pathlib.Path(next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--cwd=")))
+(cwd / "index.html").write_text("<h1>OK</h1>", encoding="utf-8")
+(cwd / ".fair-eval").mkdir(exist_ok=True)
+(cwd / ".fair-eval" / "secret.txt").write_text("secret", encoding="utf-8")
+os.symlink(".fair-eval/secret.txt", cwd / "leak-run.html")
+os.symlink("/etc/passwd", cwd / "leak-passwd.txt")
+os.symlink("/nonexistent/target", cwd / "broken.html")
+os.symlink("/etc", cwd / "leak-dir")
+print(json.dumps({"type": "result", "usage": {"input_tokens": 10, "output_tokens": 5}, "cost_usd": 0.01}))
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IEXEC)
+
+    res, skipped = await run_candidate(
+        _make_model(slug="m-sym", model="prov/sym"),
+        _make_eval(),
+        DefaultsConfig(),
+        tmp_path / "output",
+        omp_bin=str(fake_omp),
+    )
+    assert not skipped
+    assert res.status == "ok"
+    assert res.files_created == ["index.html"]
+
+
+async def test_run_candidate_cancelling_during_timeout_grace_period_escalates_to_sigkill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import fair_eval.omp_runner as omp_mod
+
+    pid_file = tmp_path / "pids.json"
+    fake_omp = tmp_path / "omp"
+    fake_omp.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"])
+with open({str(pid_file)!r}, "w", encoding="utf-8") as fh:
+    json.dump({{"parent": os.getpid(), "child": child.pid}}, fh)
+time.sleep(30)
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IEXEC)
+
+    sigterm_sent = asyncio.Event()
+    orig_signal = omp_mod._signal_process_group
+
+    def _spy_signal(proc, sig):
+        orig_signal(proc, sig)
+        if sig == signal.SIGTERM:
+            sigterm_sent.set()
+
+    monkeypatch.setattr(omp_mod, "_signal_process_group", _spy_signal)
+    monkeypatch.setattr(omp_mod, "TERMINATE_GRACE_SECONDS", 5.0)
+    monkeypatch.setattr(omp_mod, "parse_duration_seconds", lambda _v: -59.5)
+
+    task = asyncio.create_task(
+        run_candidate(
+            _make_model(slug="m-cancel-to", model="prov/cancel-to"),
+            _make_eval(),
+            DefaultsConfig(),
+            tmp_path / "output",
+            omp_bin=str(fake_omp),
+        )
+    )
+    await asyncio.wait_for(sigterm_sent.wait(), timeout=2.0)
+    assert pid_file.exists()
+    pids = json.loads(pid_file.read_text(encoding="utf-8"))
+
+    t_cancel = asyncio.get_running_loop().time()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    elapsed = asyncio.get_running_loop().time() - t_cancel
+
+    assert elapsed < 2.0
+    await asyncio.sleep(0.05)
+    assert not _is_pid_alive(pids["parent"])
+    assert not _is_pid_alive(pids["child"])

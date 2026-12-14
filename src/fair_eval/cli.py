@@ -9,8 +9,11 @@ from typing import Annotated
 
 import typer
 import yaml
+from playwright.async_api import Error as AsyncPlaywrightError
+from playwright.sync_api import Error as SyncPlaywrightError
 from playwright.sync_api import sync_playwright
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from fair_eval.config import (
@@ -46,8 +49,16 @@ def _cli_error_guard() -> Iterator[None]:
     """Print expected configuration/runtime errors cleanly and exit with status 1."""
     try:
         yield
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
-        console.print(f"[red]Error:[/red] {exc}", soft_wrap=True)
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        subprocess.SubprocessError,
+        yaml.YAMLError,
+        AsyncPlaywrightError,
+        SyncPlaywrightError,
+    ) as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}", soft_wrap=True)
         raise typer.Exit(code=1) from exc
 
 
@@ -87,7 +98,7 @@ def _run_validate(cfg: BenchmarkConfig, omp_bin: str) -> None:
     check_playwright_chromium()
     console.print("[green]Validation passed.[/green]")
     for w in warnings:
-        console.print(f"[yellow]Warning:[/yellow] {w}")
+        console.print(f"[yellow]Warning:[/yellow] {escape(w)}")
 
 
 def _print_prepare_summary(res: dict[str, list[ReferenceCaptureMeta]]) -> None:
@@ -96,9 +107,9 @@ def _print_prepare_summary(res: dict[str, list[ReferenceCaptureMeta]]) -> None:
         return
     for slug, metas in res.items():
         warns = [m.warning for m in metas if m.warning]
-        console.print(f"Prepared [bold]{slug}[/bold]: {len(metas)} reference(s)")
+        console.print(f"Prepared [bold]{escape(slug)}[/bold]: {len(metas)} reference(s)")
         for w in warns:
-            console.print(f"  [yellow]Warning:[/yellow] {w}")
+            console.print(f"  [yellow]Warning:[/yellow] {escape(w)}")
 
 
 def _print_run_summary(results: list[tuple[RunResult, bool]]) -> None:
@@ -111,9 +122,9 @@ def _print_run_summary(results: list[tuple[RunResult, bool]]) -> None:
     for r, skipped in results:
         label = f"{r.status} (skipped)" if skipped else r.status
         table.add_row(
-            r.model_slug,
-            r.eval_slug,
-            label,
+            escape(r.model_slug),
+            escape(r.eval_slug),
+            escape(label),
             f"{r.duration_sec:.1f}",
             f"{r.cost_usd:.4f}" if r.cost_usd is not None else "N/A",
         )
@@ -123,7 +134,9 @@ def _print_run_summary(results: list[tuple[RunResult, bool]]) -> None:
 def _print_verify_summary(results: list[tuple[str, str, VerifyResult, bool]]) -> None:
     for m_slug, e_slug, r, skipped in results:
         tag = "skipped" if skipped else ("PASS" if r.passed else "FAIL")
-        console.print(f"Verify {m_slug} / {e_slug}: {tag} ({r.found_html_count} HTML)")
+        console.print(
+            f"Verify {escape(m_slug)} / {escape(e_slug)}: {tag} ({r.found_html_count} HTML)"
+        )
 
 
 def _print_judge_summary(results: list[tuple[str, str, JudgeResult, bool]]) -> None:
@@ -133,7 +146,7 @@ def _print_judge_summary(results: list[tuple[str, str, JudgeResult, bool]]) -> N
             if skipped
             else (f"{r.weighted_total:.1f}" if r.weighted_total is not None else "ERR")
         )
-        console.print(f"Judge {m_slug} / {e_slug}: {tag}")
+        console.print(f"Judge {escape(m_slug)} / {escape(e_slug)}: {tag}")
 
 
 @app.command()
@@ -240,7 +253,9 @@ def report(
     with _cli_error_guard():
         cfg, sel_models, sel_evals = _load_selected(config, evals_dir, models, evals)
         summary_p, md_p, html_p = generate_reports(cfg, sel_evals, output_dir, models=sel_models)
-        console.print(f"Reports written:\n- {summary_p}\n- {md_p}\n- {html_p}")
+        console.print(
+            f"Reports written:\n- {escape(str(summary_p))}\n- {escape(str(md_p))}\n- {escape(str(html_p))}"
+        )
 
 
 async def _run_all_stages(
@@ -299,7 +314,12 @@ def run_all(
             )
         )
         summary_p, md_p, html_p = generate_reports(cfg, sel_evals, output_dir, models=sel_models)
-        console.print(f"[green]All stages complete.[/green]\n- {summary_p}\n- {md_p}\n- {html_p}")
+        console.print(
+            f"[green]All stages complete.[/green]\n"
+            f"- {escape(str(summary_p))}\n"
+            f"- {escape(str(md_p))}\n"
+            f"- {escape(str(html_p))}"
+        )
 
 
 if __name__ == "__main__":

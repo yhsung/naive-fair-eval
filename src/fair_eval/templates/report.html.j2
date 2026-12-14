@@ -111,7 +111,7 @@
         <circle cx="{{ pt.x }}" cy="{{ pt.y }}" r="6" fill="#2563eb" opacity="0.85">
           <title>{{ pt.label }}: score={{ '%.1f'|format(pt.score) }}, cost=${{ '%.4f'|format(pt.cost) }}</title>
         </circle>
-        <text x="{{ pt.x + 9 }}" y="{{ pt.y + 4 }}" font-size="11" fill="#0f172a">{{ pt.label }}</text>
+        <text x="{{ pt.label_x }}" y="{{ pt.y + 4 }}" text-anchor="{{ pt.anchor }}" font-size="11" fill="#0f172a">{{ pt.label }}</text>
       {% endfor %}
     </svg>
   </section>
@@ -140,12 +140,14 @@
               {% else %}
                 <strong>N/A</strong>
               {% endif %}
-              {% if item.run_status == 'ok' and item.verify_passed %}
-                <span class="badge badge-ok">PASS</span>
-              {% elif item.run_status != 'ok' %}
+              {% if item.run_status != 'ok' %}
                 <span class="badge badge-err">{{ item.run_status }}</span>
-              {% else %}
+              {% elif not item.verify_passed %}
                 <span class="badge badge-warn">VERIFY FAIL</span>
+              {% elif item.judge_error %}
+                <span class="badge badge-err">JUDGE ERR</span>
+              {% else %}
+                <span class="badge badge-ok">PASS</span>
               {% endif %}
             </div>
           </div>
@@ -179,6 +181,9 @@
             {% endif %}
             {% if item.overall_comment %}
               <p><strong>Judge:</strong> {{ item.overall_comment }}</p>
+            {% endif %}
+            {% if item.judge_error %}
+              <p style="color:var(--err)"><strong>Judge error:</strong> {{ item.judge_error }}</p>
             {% endif %}
             {% if item.verify_errors %}
               <p style="color:var(--err)"><strong>Verify errors:</strong> {{ item.verify_errors | join('; ') }}</p>

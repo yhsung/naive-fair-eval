@@ -49,6 +49,7 @@ def _collect_pair_artifacts(
     v_passed = bool(verify_data and verify_data.get("passed"))
     verify_errors = (verify_data.get("summary_errors") or []) if verify_data else []
     j_score = _as_float(judge_data.get("weighted_total")) if judge_data else None
+    judge_error = judge_data.get("error") if judge_data else None
 
     html_links: list[dict[str, str]] = []
     screenshots: list[dict[str, str]] = []
@@ -79,6 +80,7 @@ def _collect_pair_artifacts(
         "verify_passed": v_passed,
         "verify_errors": verify_errors,
         "judge_score": j_score,
+        "judge_error": judge_error,
         "scores": (judge_data.get("scores") or []) if judge_data else [],
         "overall_comment": (judge_data.get("overall_comment") or "") if judge_data else "",
         "html_links": html_links,
@@ -215,10 +217,16 @@ def _build_markdown(
     anomalies: list[str] = []
     for ev_slug, items in by_eval.items():
         for item in items:
-            if item["run_status"] != "ok" or not item["verify_passed"]:
-                errors = item["verify_errors"] or (
-                    [item["run_error"]] if item["run_error"] else []
-                )
+            if (
+                item["run_status"] != "ok"
+                or not item["verify_passed"]
+                or item.get("judge_error")
+            ):
+                errors = list(item["verify_errors"])
+                if item["run_error"] and item["run_error"] not in errors:
+                    errors.append(item["run_error"])
+                if item.get("judge_error"):
+                    errors.append(f"Judge error: {item['judge_error']}")
                 anomalies.append(
                     f"- `{item['model_slug']}` / `{ev_slug}`: run=`{item['run_status']}` "
                     f"verify_passed=`{item['verify_passed']}` "
@@ -243,13 +251,18 @@ def _compute_chart_points(
         if r["avg_score"] is not None and r["total_cost_usd"] is not None:
             px = 60.0 + (r["total_cost_usd"] / max_cost) * 660.0
             py = 250.0 - (r["avg_score"] / 100.0) * 230.0
+            pt_x = round(px, 1)
+            anchor = "end" if pt_x > 540 else "start"
+            label_x = round(pt_x - 9, 1) if pt_x > 540 else round(pt_x + 9, 1)
             chart_points.append(
                 {
                     "label": r["model_slug"],
                     "score": r["avg_score"],
                     "cost": r["total_cost_usd"],
-                    "x": round(px, 1),
+                    "x": pt_x,
                     "y": round(py, 1),
+                    "anchor": anchor,
+                    "label_x": label_x,
                 }
             )
     return chart_points, max_cost

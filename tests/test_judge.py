@@ -359,3 +359,76 @@ async def test_judge_candidate_records_error_after_two_failures_and_matrix(tmp_p
     assert isinstance(res, JudgeResult)
     assert res.error is not None
     assert "exited with code 1" in res.error
+
+
+def test_stage_blind_bundle_blocks_symlinks_and_redacts_error_paths(tmp_path: Path):
+    import os
+
+    pair_dir = tmp_path / "output" / "secret-claude-sonnet-high" / "arcade-games"
+    shots = pair_dir / ".fair-eval" / "screenshots"
+    shots.mkdir(parents=True)
+    (pair_dir / "snake.html").write_text("<h1>Snake</h1>", encoding="utf-8")
+    (pair_dir / ".fair-eval" / "run.json").write_text(
+        json.dumps({"model_slug": "secret-claude-sonnet-high", "cost_usd": 0.42}),
+        encoding="utf-8",
+    )
+    (shots / "snake-initial.png").write_bytes(b"fake-png-bytes")
+
+    # Malicious symlinks targeting .fair-eval metadata and host files
+    os.symlink(".fair-eval/run.json", pair_dir / "leak-run.json")
+    os.symlink("/etc/passwd", pair_dir / "leak-passwd.txt")
+    os.symlink(".fair-eval", pair_dir / "leak-dir")
+
+    resolved_pair = str(pair_dir.resolve())
+    verify_res = VerifyResult(
+        profile="arcade_games",
+        verified_at="2026-12-14T21:00:00+08:00",
+        expected_html_count=1,
+        found_html_count=1,
+        keyword_matches={},
+        passed=False,
+        summary_errors=[
+            f"Error in {pair_dir}/snake.html for secret-claude-sonnet-high",
+        ],
+        pages=[
+            PageVerifyResult(
+                path="snake.html",
+                title="Snake",
+                console_errors=[f"Console error at {resolved_pair}/app.js"],
+                page_errors=[f"ReferenceError in secret-claude-sonnet-high at {pair_dir}/game.js"],
+                failed_requests=[f"HTTP 404 {resolved_pair}/secret-claude-sonnet-high/missing.js"],
+                blank_screen=False,
+                dom_metrics={"canvas_count": 1},
+                screenshots={"initial": ".fair-eval/screenshots/snake-initial.png"},
+            )
+        ],
+    )
+
+    refs_dir = tmp_path / "output" / "_references" / "arcade-games"
+    staging = tmp_path / "staging"
+    staging.mkdir()
+
+    stage_blind_bundle(
+        pair_dir=pair_dir,
+        eval_cfg=_sample_eval(),
+        verify_result=verify_res,
+        references_dir=refs_dir,
+        staging_dir=staging,
+        candidate_id="Candidate-abcd1234",
+    )
+
+    assert (staging / "artifacts" / "snake.html").exists()
+    assert not (staging / "artifacts" / "leak-run.json").exists()
+    assert not (staging / "artifacts" / "leak-passwd.txt").exists()
+    assert not (staging / "artifacts" / "leak-dir").exists()
+
+    summary_text = (staging / "verify_summary.json").read_text(encoding="utf-8")
+    assert "secret-claude-sonnet-high" not in summary_text
+    assert str(pair_dir) not in summary_text
+    assert resolved_pair not in summary_text
+
+    summary_obj = json.loads(summary_text)
+    assert len(summary_obj["summary_errors"]) == 1
+    assert len(summary_obj["pages"][0]["console_errors"]) == 1
+    assert len(summary_obj["pages"][0]["page_errors"]) == 1
+    assert len(summary_obj["pages"][0]["failed_requests"]) == 1

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import tempfile
 import threading
 import urllib.parse
 from datetime import UTC, datetime
@@ -16,7 +17,7 @@ from playwright.async_api import async_playwright
 from pydantic import BaseModel, ValidationError
 
 from fair_eval.config import EvalConfig, ModelSpec
-from fair_eval.io_utils import atomic_write_json, ensure_within_dir
+from fair_eval.io_utils import atomic_write_json, ensure_within_dir, iter_safe_pair_files
 
 logger = logging.getLogger(__name__)
 _GOTO_TIMEOUT_MS = 20_000
@@ -61,17 +62,44 @@ def _is_blocked_path(raw_path: str) -> bool:
 
 
 class _IsolatedStaticHandler(SimpleHTTPRequestHandler):
-    """Static HTTP handler that blocks access to any '.fair-eval' metadata segment."""
+    """Static HTTP handler that blocks access to '.fair-eval' and symlink escapes."""
+
+    def _blocked_sentinel(self) -> str:
+        return str(Path(self.directory) / "__blocked__" / ".fair-eval")
+
+    def _is_safe_local_path(self, candidate: Path) -> bool:
+        try:
+            root_resolved = Path(self.directory).resolve()
+            resolved = candidate.resolve()
+            rel = resolved.relative_to(root_resolved)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return not any(part.lower() == ".fair-eval" for part in rel.parts)
 
     def translate_path(self, path: str) -> str:
         if _is_blocked_path(path):
-            return str(Path(self.directory) / "__blocked__" / ".fair-eval")
-        return super().translate_path(path)
+            return self._blocked_sentinel()
+        translated = super().translate_path(path)
+        if not self._is_safe_local_path(Path(translated)):
+            return self._blocked_sentinel()
+        return translated
 
     def send_head(self):
         if _is_blocked_path(self.path):
             self.send_error(404, "Not found")
             return None
+        translated_path = Path(super().translate_path(self.path))
+        if not self._is_safe_local_path(translated_path):
+            self.send_error(404, "Not found")
+            return None
+        if translated_path.is_dir():
+            for index in self.index_pages:
+                idx_path = translated_path / index
+                if idx_path.is_file() or idx_path.is_symlink():
+                    if not self._is_safe_local_path(idx_path):
+                        self.send_error(404, "Not found")
+                        return None
+                    break
         return super().send_head()
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -90,14 +118,11 @@ def start_isolated_http_server(root_dir: Path) -> tuple[ThreadingHTTPServer, int
 
 def discover_html_files(pair_dir: Path) -> list[Path]:
     """Discover non-metadata HTML files under pair_dir sorted by relative POSIX path."""
-    files = [
+    return [
         p
-        for p in pair_dir.rglob("*")
-        if p.is_file()
-        and p.suffix.lower() in {".html", ".htm"}
-        and ".fair-eval" not in p.relative_to(pair_dir).parts
+        for p, _ in iter_safe_pair_files(pair_dir)
+        if p.suffix.lower() in {".html", ".htm"}
     ]
-    return sorted(files, key=lambda p: p.relative_to(pair_dir).as_posix())
 
 
 def match_keywords(
@@ -205,31 +230,52 @@ async def _run_data_chart_probe(
         await page.screenshot(path=str(full_abs))
     shots["full"] = full_rel
 
-    before_text = await page.evaluate("() => document.body ? document.body.innerText : ''")
     chart_box = await page.evaluate(
         """() => {
-            const el = document.querySelector('svg, canvas');
-            if (!el) return null;
-            const r = el.getBoundingClientRect();
+            const candidates = Array.from(document.querySelectorAll('svg, canvas'));
+            let best = null;
+            let bestArea = 0;
+            for (const el of candidates) {
+                const rect = el.getBoundingClientRect();
+                if (rect.width > 10 && rect.height > 10) {
+                    const area = rect.width * rect.height;
+                    if (area > bestArea) {
+                        bestArea = area;
+                        best = el;
+                    }
+                }
+            }
+            if (!best) return null;
+            best.scrollIntoView({block: 'center', inline: 'center'});
+            const r = best.getBoundingClientRect();
             return {x: r.left, y: r.top, w: r.width, h: r.height};
         }"""
     )
     hovered = False
-    if chart_box and chart_box["w"] > 10 and chart_box["h"] > 10:
-        for fx, fy in ((0.5, 0.5), (0.35, 0.4), (0.65, 0.6)):
-            hx = chart_box["x"] + chart_box["w"] * fx
-            hy = chart_box["y"] + chart_box["h"] * fy
-            await page.mouse.move(hx, hy)
-            await page.wait_for_timeout(200)
-            after_text = await page.evaluate("() => document.body ? document.body.innerText : ''")
-            if after_text != before_text:
-                hovered = True
-                break
     hover_rel = f".fair-eval/screenshots/{stem}-hover.png"
     hover_abs = pair_dir / hover_rel
-    await page.screenshot(path=str(hover_abs))
-    shots["hover"] = hover_rel
-    return hovered or (compute_image_diff_ratio(init_abs, hover_abs) > 0.0005)
+    with tempfile.TemporaryDirectory(prefix="fair-eval-hover-") as tmp_dir:
+        baseline_abs = init_abs
+        if chart_box and chart_box["w"] > 10 and chart_box["h"] > 10:
+            baseline_abs = Path(tmp_dir) / "pre-hover.png"
+            await page.screenshot(path=str(baseline_abs))
+            before_text = await page.evaluate(
+                "() => document.body ? document.body.innerText : ''"
+            )
+            for fx, fy in ((0.5, 0.5), (0.35, 0.4), (0.65, 0.6)):
+                hx = chart_box["x"] + chart_box["w"] * fx
+                hy = chart_box["y"] + chart_box["h"] * fy
+                await page.mouse.move(hx, hy)
+                await page.wait_for_timeout(200)
+                after_text = await page.evaluate(
+                    "() => document.body ? document.body.innerText : ''"
+                )
+                if after_text != before_text:
+                    hovered = True
+                    break
+        await page.screenshot(path=str(hover_abs))
+        shots["hover"] = hover_rel
+        return hovered or (compute_image_diff_ratio(baseline_abs, hover_abs) > 0.0005)
 
 
 async def _verify_single_page(

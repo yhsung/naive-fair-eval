@@ -422,3 +422,102 @@ def test_individual_subcommands_and_matrix_filtering(tmp_path: Path):
     summary = json.loads((out_dir / "_reports" / "summary.json").read_text(encoding="utf-8"))
     assert [row["model_slug"] for row in summary["leaderboard"]] == ["model-good"]
     assert summary["evals"] == ["eval-one"]
+
+
+def test_cli_handles_playwright_error_with_rich_markup_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from playwright.async_api import Error as AsyncPlaywrightError
+    from playwright.sync_api import Error as SyncPlaywrightError
+
+    cfg_path = tmp_path / "models.yaml"
+    _write_two_model_config(cfg_path)
+    evals_dir = tmp_path / "evals"
+    _write_mini_chart_eval(evals_dir / "mini-chart")
+    mock_omp = _write_mock_omp(tmp_path / "omp")
+    out_dir = tmp_path / "output"
+    runner = CliRunner()
+
+    async def _boom_prepare(*args, **kwargs):
+        raise AsyncPlaywrightError("Browser error [bold]markup[/broken] in prepare")
+
+    monkeypatch.setattr("fair_eval.cli.prepare_all", _boom_prepare)
+    res_prep = runner.invoke(
+        app,
+        [
+            "prepare",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--output-dir",
+            str(out_dir),
+        ],
+    )
+    assert res_prep.exit_code == 1, res_prep.output
+    assert isinstance(res_prep.exception, SystemExit)
+    assert "[bold]markup[/broken]" in res_prep.output
+    assert "Traceback" not in res_prep.output
+
+    async def _boom_verify(*args, **kwargs):
+        raise AsyncPlaywrightError("Verify error [bold]markup[/broken] in verify")
+
+    monkeypatch.setattr("fair_eval.cli.verify_matrix", _boom_verify)
+    res_verify = runner.invoke(
+        app,
+        [
+            "verify",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--output-dir",
+            str(out_dir),
+        ],
+    )
+    assert res_verify.exit_code == 1, res_verify.output
+    assert isinstance(res_verify.exception, SystemExit)
+    assert "[bold]markup[/broken]" in res_verify.output
+    assert "Traceback" not in res_verify.output
+
+    def _boom_sync_pw():
+        raise SyncPlaywrightError("Sync error [bold]markup[/broken]")
+
+    monkeypatch.setattr("fair_eval.cli.check_playwright_chromium", _boom_sync_pw)
+    res_val = runner.invoke(
+        app,
+        [
+            "validate",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--omp-bin",
+            str(mock_omp),
+        ],
+    )
+    assert res_val.exit_code == 1, res_val.output
+    assert isinstance(res_val.exception, SystemExit)
+    assert "[bold]markup[/broken]" in res_val.output
+    assert "Traceback" not in res_val.output
+
+    # Dynamic warnings in validate / prepare must also escape Rich markup
+    monkeypatch.setattr("fair_eval.cli.check_playwright_chromium", lambda: None)
+    monkeypatch.setattr(
+        "fair_eval.cli.validate_omp_models",
+        lambda *a, **kw: ["Warning with [bold]markup[/broken] inside"],
+    )
+    res_warn = runner.invoke(
+        app,
+        [
+            "validate",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--omp-bin",
+            str(mock_omp),
+        ],
+    )
+    assert res_warn.exit_code == 0, res_warn.output
+    assert "[bold]markup[/broken]" in res_warn.output

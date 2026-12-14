@@ -57,3 +57,24 @@ def ensure_within_dir(target: Path, root: Path) -> Path:
     if resolved_target != resolved_root and resolved_root not in resolved_target.parents:
         raise ValueError(f"Path {resolved_target} escapes allowed root {resolved_root}")
     return resolved_target
+
+
+def iter_safe_pair_files(pair_dir: Path) -> list[tuple[Path, Path]]:
+    """Return sorted (path, rel_path) pairs for safe non-symlink, non-metadata files."""
+    resolved_root = pair_dir.resolve()
+    safe_files: list[tuple[Path, Path]] = []
+    for candidate in pair_dir.rglob("*"):
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        rel = candidate.relative_to(pair_dir)
+        if any(part.lower() == ".fair-eval" for part in rel.parts):
+            continue
+        try:
+            resolved_rel = candidate.resolve().relative_to(resolved_root)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if any(part.lower() == ".fair-eval" for part in resolved_rel.parts):
+            continue
+        safe_files.append((candidate, rel))
+    safe_files.sort(key=lambda item: item[1].as_posix())
+    return safe_files

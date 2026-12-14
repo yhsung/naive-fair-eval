@@ -30,6 +30,7 @@ from fair_eval.io_utils import (
     atomic_write_json,
     atomic_write_text,
     ensure_within_dir,
+    iter_safe_pair_files,
     parse_duration_seconds,
 )
 
@@ -300,15 +301,21 @@ def _signal_process_group(proc: asyncio.subprocess.Process, sig: int) -> None:
 async def _terminate_process_group(proc: asyncio.subprocess.Process) -> tuple[bytes, bytes]:
     _signal_process_group(proc, signal.SIGTERM)
     try:
-        return await asyncio.wait_for(proc.communicate(), timeout=TERMINATE_GRACE_SECONDS)
-    except TimeoutError:
-        _signal_process_group(proc, signal.SIGKILL)
         try:
             return await asyncio.wait_for(proc.communicate(), timeout=TERMINATE_GRACE_SECONDS)
         except TimeoutError:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(proc.wait(), timeout=1.0)
-            return b"", b""
+            _signal_process_group(proc, signal.SIGKILL)
+            try:
+                return await asyncio.wait_for(proc.communicate(), timeout=TERMINATE_GRACE_SECONDS)
+            except TimeoutError:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                return b"", b""
+    except BaseException:
+        _signal_process_group(proc, signal.SIGKILL)
+        with contextlib.suppress(BaseException):
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
+        raise
 
 
 async def run_candidate(
@@ -393,11 +400,7 @@ async def run_candidate(
             shutil.copy2(session_files[0], meta_dir / "session.jsonl")
 
     usage, cost_usd = parse_omp_events(stdout_text)
-    files_created = sorted(
-        p.relative_to(pair_dir).as_posix()
-        for p in pair_dir.rglob("*")
-        if p.is_file() and ".fair-eval" not in p.relative_to(pair_dir).parts
-    )
+    files_created = [rel.as_posix() for _, rel in iter_safe_pair_files(pair_dir)]
 
     if timed_out:
         status: Literal["ok", "max_cost", "timeout", "error"] = "timeout"

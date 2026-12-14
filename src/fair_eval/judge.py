@@ -16,7 +16,12 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from fair_eval.config import BenchmarkConfig, EvalConfig, JudgeConfig, ModelSpec, RubricItem
-from fair_eval.io_utils import atomic_write_json, ensure_within_dir, parse_duration_seconds
+from fair_eval.io_utils import (
+    atomic_write_json,
+    ensure_within_dir,
+    iter_safe_pair_files,
+    parse_duration_seconds,
+)
 from fair_eval.omp_runner import parse_omp_events
 from fair_eval.verifier import VerifyResult
 
@@ -112,6 +117,29 @@ def compute_weighted_total(scores: list[CriterionScore], rubric: list[RubricItem
     return round(total, 2)
 
 
+def _sanitize_error_strings(errors: list[str], pair_dir: Path) -> list[str]:
+    """Redact workspace paths and candidate model slug from verifier error strings."""
+    redactions: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for needle, repl in (
+        (str(pair_dir.resolve()), "[REDACTED_PATH]"),
+        (str(pair_dir), "[REDACTED_PATH]"),
+        (pair_dir.parent.name, "[REDACTED_MODEL]"),
+    ):
+        if needle and needle not in seen:
+            seen.add(needle)
+            redactions.append((needle, repl))
+    redactions.sort(key=lambda item: len(item[0]), reverse=True)
+
+    sanitized: list[str] = []
+    for err in errors:
+        text = err
+        for needle, repl in redactions:
+            text = text.replace(needle, repl)
+        sanitized.append(text)
+    return sanitized
+
+
 def stage_blind_bundle(
     pair_dir: Path,
     eval_cfg: EvalConfig,
@@ -126,13 +154,8 @@ def stage_blind_bundle(
     artifacts_dst.mkdir(parents=True, exist_ok=True)
     shots_dst.mkdir(parents=True, exist_ok=True)
 
-    # Copy non-metadata candidate artifacts
-    for src in sorted(pair_dir.rglob("*")):
-        if not src.is_file():
-            continue
-        rel = src.relative_to(pair_dir)
-        if ".fair-eval" in rel.parts:
-            continue
+    # Copy non-metadata candidate artifacts (excluding symlinks and metadata escapes)
+    for src, rel in iter_safe_pair_files(pair_dir):
         ensure_within_dir(src, pair_dir)
         dst = ensure_within_dir(artifacts_dst / rel, artifacts_dst)
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -146,7 +169,7 @@ def stage_blind_bundle(
         anon_shots: dict[str, str] = {}
         for kind, rel_shot in p.screenshots.items():
             src_shot = ensure_within_dir(pair_dir / rel_shot, pair_dir)
-            if src_shot.exists():
+            if src_shot.exists() and not src_shot.is_symlink():
                 anon_name = f"shot-{shot_idx:02d}.png"
                 shot_idx += 1
                 shutil.copy2(src_shot, shots_dst / anon_name)
@@ -158,9 +181,9 @@ def stage_blind_bundle(
             {
                 "path": p.path,
                 "title": p.title,
-                "console_errors": p.console_errors,
-                "page_errors": p.page_errors,
-                "failed_requests": p.failed_requests,
+                "console_errors": _sanitize_error_strings(p.console_errors, pair_dir),
+                "page_errors": _sanitize_error_strings(p.page_errors, pair_dir),
+                "failed_requests": _sanitize_error_strings(p.failed_requests, pair_dir),
                 "blank_screen": p.blank_screen,
                 "dom_metrics": p.dom_metrics,
                 "interaction_diff_ratio": p.interaction_diff_ratio,
@@ -175,7 +198,7 @@ def stage_blind_bundle(
         "found_html_count": verify_result.found_html_count,
         "keyword_matches": verify_result.keyword_matches,
         "passed": verify_result.passed,
-        "summary_errors": verify_result.summary_errors,
+        "summary_errors": _sanitize_error_strings(verify_result.summary_errors, pair_dir),
         "pages": sanitized_pages,
     }
     atomic_write_json(staging_dir / "verify_summary.json", verify_summary)

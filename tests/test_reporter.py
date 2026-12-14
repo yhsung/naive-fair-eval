@@ -152,6 +152,10 @@ def test_generate_reports_ranking_links_and_xss_escaping(tmp_path: Path):
     assert "&lt;script&gt;alert(9)&lt;/script&gt;" in html_text
     assert "http://" not in html_text
     assert "https://" not in html_text
+    assert 'text-anchor="end"' in html_text
+    assert 'x="711.0"' in html_text
+    assert 'text-anchor="end" font-size="11" fill="#0f172a">m-alpha</text>' in html_text
+    assert 'text-anchor="start" font-size="11" fill="#0f172a">m-beta</text>' in html_text
 
 
 def test_generate_reports_missing_artifacts_subset_and_ties(tmp_path: Path):
@@ -208,3 +212,56 @@ def test_generate_reports_missing_artifacts_subset_and_ties(tmp_path: Path):
     sub_summary_p, _, _ = generate_reports(cfg, [ev], out_dir, models=[cfg.models[0]])
     sub_summary = json.loads(sub_summary_p.read_text(encoding="utf-8"))
     assert [r["model_slug"] for r in sub_summary["leaderboard"]] == ["m-missing"]
+
+
+def test_generate_reports_surfaces_judge_error_and_omits_pass_badge(tmp_path: Path):
+    out_dir = tmp_path / "output"
+    cfg = BenchmarkConfig(
+        judge=JudgeConfig(model="prov/judge"),
+        models=[ModelSpec(slug="m-jerr", model="prov/jerr", thinking="high")],
+    )
+    ev = EvalConfig(
+        slug="arcade-games",
+        title="Arcade",
+        tools=["read", "write"],
+        rubric=[RubricItem(id="q", name="Quality", weight=100, description="Q")],
+        prompt="games",
+    )
+    _seed_pair(out_dir, "m-jerr", "arcade-games", score=None, cost=0.12, passed=True, status="ok")
+    judge_json = out_dir / "m-jerr" / "arcade-games" / ".fair-eval" / "judge.json"
+    judge_json.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "judge_model": "prov/judge",
+                "judge_thinking": "high",
+                "candidate_id": "Candidate-err",
+                "judged_at": "2026-12-14T21:02:00+08:00",
+                "judge_cost_usd": 0.01,
+                "scores": [],
+                "weighted_total": None,
+                "strengths": [],
+                "weaknesses": [],
+                "overall_comment": "Judge evaluation failed after retry.",
+                "error": "Judge exited with code 1 <script>alert(7)</script>",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    summary_p, md_p, html_p = generate_reports(cfg, [ev], out_dir)
+    summary = json.loads(summary_p.read_text(encoding="utf-8"))
+    entry = summary["by_eval"]["arcade-games"][0]
+    assert entry["judge_error"] == "Judge exited with code 1 <script>alert(7)</script>"
+
+    md_text = md_p.read_text(encoding="utf-8")
+    assert "## Failures & Anomalies" in md_text
+    assert "m-jerr" in md_text.split("## Failures & Anomalies", 1)[1]
+    assert "Judge exited with code 1" in md_text
+
+    html_text = html_p.read_text(encoding="utf-8")
+    assert '<span class="badge badge-ok">PASS</span>' not in html_text
+    assert "JUDGE ERR" in html_text
+    assert "Judge error:" in html_text
+    assert "<script>alert(7)</script>" not in html_text
+    assert "&lt;script&gt;alert(7)&lt;/script&gt;" in html_text
