@@ -1,0 +1,329 @@
+import json
+import stat
+from pathlib import Path
+
+import pytest
+
+from fair_eval.config import (
+    BenchmarkConfig,
+    DefaultsConfig,
+    EvalConfig,
+    JudgeConfig,
+    ModelSpec,
+    RubricItem,
+)
+from fair_eval.omp_runner import (
+    build_candidate_command,
+    get_omp_version,
+    parse_omp_events,
+    run_candidate,
+    run_matrix,
+    validate_omp_models,
+)
+
+
+def _make_eval() -> EvalConfig:
+    return EvalConfig(
+        slug="demo-eval",
+        title="Demo",
+        tools=["read", "write"],
+        max_time="2s",
+        max_cost=0.5,
+        rubric=[RubricItem(id="q", name="Q", weight=100, description="Quality")],
+        prompt="write hello.html",
+    )
+
+
+def _make_model(
+    slug: str = "m-high", model: str = "prov/mod", thinking: str | None = "high"
+) -> ModelSpec:
+    return ModelSpec(slug=slug, model=model, thinking=thinking)
+
+
+def test_build_candidate_command_has_sterile_flags(tmp_path: Path):
+    cmd = build_candidate_command(
+        omp_bin="omp",
+        model_spec=_make_model(),
+        eval_cfg=_make_eval(),
+        defaults=DefaultsConfig(),
+        pair_dir=tmp_path / "pair",
+        session_dir=tmp_path / "sess",
+    )
+    for flag in [
+        "-p",
+        "--mode",
+        "json",
+        "--auto-approve",
+        "--no-pty",
+        "--no-title",
+        "--no-skills",
+        "--no-rules",
+        "--no-context-files",
+        "--no-extensions",
+        "--no-lsp",
+        "--no-prewalk",
+        "--no-judge",
+        "--no-spotlight",
+        "--no-tools",
+        "--tools=read,write",
+        "--model=prov/mod",
+        "--smol=prov/mod",
+        "--slow=prov/mod",
+        "--plan=prov/mod",
+        "--thinking=high",
+    ]:
+        assert flag in cmd
+    assert cmd[-2:] == ["--", "write hello.html"]
+
+
+def test_parse_omp_events_defensive_fields():
+    events = "\n".join(
+        [
+            json.dumps(
+                {
+                    "type": "turn_end",
+                    "message": {
+                        "usage": {"input_tokens": 100, "output_tokens": 50},
+                        "cost_usd": 0.01,
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "agent_end",
+                    "usage": {
+                        "input": 200,
+                        "output": 80,
+                        "cacheRead": 40,
+                        "cost": {"total": 0.025},
+                    },
+                }
+            ),
+            "not-json-line",
+        ]
+    )
+    usage, cost = parse_omp_events(events)
+    assert usage.input_tokens == 300
+    assert usage.output_tokens == 130
+    assert usage.cache_read_tokens == 40
+    assert usage.total_tokens == 470
+    assert cost == pytest.approx(0.035)
+
+    empty_usage, empty_cost = parse_omp_events('{"type": "message"}\n')
+    assert empty_usage.input_tokens is None
+    assert empty_cost is None
+
+
+def test_validate_omp_models(tmp_path: Path):
+    fake_omp = tmp_path / "omp"
+    fake_omp.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+if sys.argv[1:3] == ["models", "--json"]:
+    print(json.dumps({"models": [
+        {"selector": "prov/mod", "id": "mod", "thinking": ["low", "high"]},
+        {"selector": "prov/judge", "id": "judge", "thinking": ["high"]}
+    ]}))
+    sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IEXEC)
+
+    cfg = BenchmarkConfig(
+        judge=JudgeConfig(model="prov/judge", thinking="high"),
+        models=[_make_model()],
+    )
+    warnings = validate_omp_models(cfg, omp_bin=str(fake_omp))
+    assert warnings == []
+
+    bad_cfg = BenchmarkConfig(
+        judge=JudgeConfig(model="prov/missing", thinking="high"),
+        models=[_make_model()],
+    )
+    with pytest.raises(ValueError, match="prov/missing"):
+        validate_omp_models(bad_cfg, omp_bin=str(fake_omp))
+
+
+async def test_run_candidate_clean_dir_exit_codes_and_resume(tmp_path: Path):
+    fake_omp = tmp_path / "omp"
+    fake_omp.write_text(
+        """#!/usr/bin/env python3
+import json, os, pathlib, sys
+cwd = None
+sess = None
+model = None
+for a in sys.argv[1:]:
+    if a.startswith("--cwd="): cwd = pathlib.Path(a.split("=", 1)[1])
+    if a.startswith("--session-dir="): sess = pathlib.Path(a.split("=", 1)[1])
+    if a.startswith("--model="): model = a.split("=", 1)[1]
+
+assert cwd is not None and list(cwd.iterdir()) == [], f"cwd not empty: {list(cwd.iterdir())}"
+assert not (cwd / ".fair-eval").exists()
+sess.mkdir(parents=True, exist_ok=True)
+(sess / "session.jsonl").write_text('{"session": 1}\\n', encoding="utf-8")
+
+if model == "prov/cost":
+    print(json.dumps({"type": "result", "usage": {"input_tokens": 10, "output_tokens": 5}, "cost_usd": 0.5}))
+    sys.exit(3)
+
+(cwd / "index.html").write_text("<h1>Hello</h1>", encoding="utf-8")
+print(json.dumps({"type": "result", "usage": {"input_tokens": 120, "output_tokens": 40}, "cost_usd": 0.02}))
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IEXEC)
+
+    out_dir = tmp_path / "output"
+    ev = _make_eval()
+    defaults = DefaultsConfig()
+
+    res1, skipped1 = await run_candidate(
+        _make_model(), ev, defaults, out_dir, omp_bin=str(fake_omp), force=False, omp_version="19.5.1"
+    )
+    assert not skipped1
+    assert res1.status == "ok"
+    assert res1.files_created == ["index.html"]
+    assert res1.cost_usd == pytest.approx(0.02)
+    assert (out_dir / "m-high" / "demo-eval" / ".fair-eval" / "session.jsonl").exists()
+
+    res2, skipped2 = await run_candidate(
+        _make_model(), ev, defaults, out_dir, omp_bin=str(fake_omp), force=False
+    )
+    assert skipped2
+    assert res2.status == "ok"
+
+    res_cost, _ = await run_candidate(
+        _make_model(slug="m-cost", model="prov/cost"), ev, defaults, out_dir, omp_bin=str(fake_omp)
+    )
+    assert res_cost.status == "max_cost"
+    assert res_cost.exit_code == 3
+
+
+def test_get_omp_version_and_catalog_warnings(tmp_path: Path):
+    fake_omp = tmp_path / "omp"
+    fake_omp.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+if sys.argv[1:] == ["--version"]:
+    print("omp banner\\n19.5.2\\n")
+    sys.exit(0)
+if sys.argv[1:3] == ["models", "--json"]:
+    print(json.dumps({"models": [
+        {"selector": "prov/mod", "id": "mod", "thinking": ["low"]},
+        {"selector": "prov/judge", "id": "judge-id", "thinking": ["high"]}
+    ]}))
+    sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IEXEC)
+
+    assert get_omp_version(str(fake_omp)) == "19.5.2"
+    assert get_omp_version(str(tmp_path / "missing-omp")) is None
+
+    cfg = BenchmarkConfig(
+        judge=JudgeConfig(model="judge-id", thinking="high"),
+        models=[_make_model(thinking="high")],
+    )
+    warnings = validate_omp_models(cfg, omp_bin=str(fake_omp))
+    assert len(warnings) == 1
+    assert "thinking='high'" in warnings[0]
+
+
+def test_build_candidate_command_without_thinking_and_defaults(tmp_path: Path):
+    ev = EvalConfig(
+        slug="e1",
+        title="E1",
+        tools=["read"],
+        rubric=[RubricItem(id="q", name="Q", weight=100, description="Q")],
+        prompt="hello",
+    )
+    cmd = build_candidate_command(
+        omp_bin="omp",
+        model_spec=_make_model(thinking=None),
+        eval_cfg=ev,
+        defaults=DefaultsConfig(max_time="10m", max_cost=1.5, thinking=None),
+        pair_dir=tmp_path / "pair",
+        session_dir=tmp_path / "sess",
+    )
+    assert not any(arg.startswith("--thinking=") for arg in cmd)
+    assert "--max-time=10m" in cmd
+    assert "--max-cost=1.5" in cmd
+
+
+async def test_run_candidate_error_force_timeout_and_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    fake_omp = tmp_path / "omp"
+    fake_omp.write_text(
+        """#!/usr/bin/env python3
+import json, pathlib, sys, time
+if sys.argv[1:] == ["--version"]:
+    print("20.0.0")
+    sys.exit(0)
+
+cwd = None
+model = None
+for a in sys.argv[1:]:
+    if a.startswith("--cwd="): cwd = pathlib.Path(a.split("=", 1)[1])
+    if a.startswith("--model="): model = a.split("=", 1)[1]
+
+if model == "prov/err":
+    print("boom on stderr", file=sys.stderr)
+    sys.exit(2)
+if model == "prov/slow":
+    time.sleep(2.0)
+    sys.exit(0)
+
+(cwd / "out.txt").write_text("ok", encoding="utf-8")
+print(json.dumps({"type": "result", "usage": {"input_tokens": 5, "output_tokens": 2}, "cost_usd": 0.01}))
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IEXEC)
+
+    out_dir = tmp_path / "output"
+    ev = _make_eval()
+    defaults = DefaultsConfig()
+
+    # Error exit code
+    res_err, skipped_err = await run_candidate(
+        _make_model(slug="m-err", model="prov/err"), ev, defaults, out_dir, omp_bin=str(fake_omp)
+    )
+    assert not skipped_err
+    assert res_err.status == "error"
+    assert res_err.exit_code == 2
+    assert "boom on stderr" in (res_err.error or "")
+    assert res_err.command_args[-1] == "<prompt>"
+    run_json = json.loads((out_dir / "m-err" / "demo-eval" / ".fair-eval" / "run.json").read_text())
+    assert run_json["command_args"][-1] == "<prompt>"
+
+    # Matrix run + force rerun
+    cfg = BenchmarkConfig(
+        defaults=DefaultsConfig(concurrency=2),
+        judge=JudgeConfig(model="prov/judge"),
+        models=[_make_model(slug="m1", model="prov/ok1"), _make_model(slug="m2", model="prov/ok2")],
+    )
+    results = await run_matrix(cfg, cfg.models, [ev], out_dir, omp_bin=str(fake_omp))
+    assert len(results) == 2
+    assert all(r.status == "ok" and not skipped and r.omp_version == "20.0.0" for r, skipped in results)
+
+    # Re-run without force skips; with force re-runs
+    results_cached = await run_matrix(cfg, cfg.models, [ev], out_dir, omp_bin=str(fake_omp))
+    assert all(skipped for _, skipped in results_cached)
+    results_forced = await run_matrix(
+        cfg, cfg.models, [ev], out_dir, omp_bin=str(fake_omp), force=True
+    )
+    assert all(not skipped for _, skipped in results_forced)
+
+    # Hard timeout test (hard_timeout = max_time_sec + 60.0 -> 0.05s via monkeypatch)
+    monkeypatch.setattr("fair_eval.omp_runner.parse_duration_seconds", lambda _v: -59.95)
+    res_to, _ = await run_candidate(
+        _make_model(slug="m-slow", model="prov/slow"), ev, defaults, out_dir, omp_bin=str(fake_omp)
+    )
+    assert res_to.status == "timeout"
+    assert "hard timeout" in (res_to.error or "")
