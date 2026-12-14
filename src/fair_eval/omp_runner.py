@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import difflib
 import json
 import logging
+import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -31,6 +34,7 @@ from fair_eval.io_utils import (
 )
 
 logger = logging.getLogger(__name__)
+TERMINATE_GRACE_SECONDS = 5.0
 
 
 class RunUsage(BaseModel):
@@ -195,20 +199,38 @@ def _extract_cost(obj: dict[str, Any]) -> float | None:
     return None
 
 
-def _walk_usage_dicts(node: Any) -> list[dict[str, Any]]:
-    found: list[dict[str, Any]] = []
-    if isinstance(node, dict):
-        if "usage" in node and isinstance(node["usage"], dict):
-            found.append(node["usage"])
-        if any(k in node for k in ("cost_usd", "total_cost", "cost")):
-            found.append(node)
-        for v in node.values():
-            if isinstance(v, (dict, list)):
-                found.extend(_walk_usage_dicts(v))
-    elif isinstance(node, list):
-        for item in node:
-            found.extend(_walk_usage_dicts(item))
-    return found
+def _extract_event_usage_and_cost(
+    ev: dict[str, Any],
+) -> tuple[tuple[int | None, int | None, int | None, int | None], float | None]:
+    """Extract at most one token-usage tuple and one USD cost from a single event."""
+    msg = ev.get("message") if isinstance(ev.get("message"), dict) else None
+    ev_usage = ev.get("usage") if isinstance(ev.get("usage"), dict) else None
+    msg_usage = (
+        msg.get("usage") if msg is not None and isinstance(msg.get("usage"), dict) else None
+    )
+
+    tokens: tuple[int | None, int | None, int | None, int | None] = (None, None, None, None)
+    for candidate in (ev_usage, msg_usage, ev, msg):
+        if candidate is None:
+            continue
+        inp = _extract_int(candidate, "input_tokens", "input")
+        out = _extract_int(candidate, "output_tokens", "output")
+        cr = _extract_int(candidate, "cache_read_tokens", "cacheRead", "cache_read")
+        cw = _extract_int(candidate, "cache_write_tokens", "cacheWrite", "cache_write")
+        if any(v is not None for v in (inp, out, cr, cw)):
+            tokens = (inp, out, cr, cw)
+            break
+
+    cost: float | None = None
+    for candidate in (ev, ev_usage, msg, msg_usage):
+        if candidate is None:
+            continue
+        c = _extract_cost(candidate)
+        if c is not None:
+            cost = c
+            break
+
+    return tokens, cost
 
 
 def parse_omp_events(events_text: str) -> tuple[RunUsage, float | None]:
@@ -235,23 +257,13 @@ def parse_omp_events(events_text: str) -> tuple[RunUsage, float | None]:
         if not isinstance(ev, dict):
             continue
 
-        # Prefer turn_end / result / agent_end level usage dicts; avoid double-counting identical sibling keys
-        seen_ids: set[int] = set()
-        for d in _walk_usage_dicts(ev):
-            if id(d) in seen_ids:
-                continue
-            seen_ids.add(id(d))
-            inp_sum = _add_int(inp_sum, _extract_int(d, "input_tokens", "input"))
-            out_sum = _add_int(out_sum, _extract_int(d, "output_tokens", "output"))
-            cr_sum = _add_int(
-                cr_sum, _extract_int(d, "cache_read_tokens", "cacheRead", "cache_read")
-            )
-            cw_sum = _add_int(
-                cw_sum, _extract_int(d, "cache_write_tokens", "cacheWrite", "cache_write")
-            )
-            c = _extract_cost(d)
-            if c is not None:
-                cost_sum = (cost_sum or 0.0) + c
+        (inp, out, cr, cw), cost = _extract_event_usage_and_cost(ev)
+        inp_sum = _add_int(inp_sum, inp)
+        out_sum = _add_int(out_sum, out)
+        cr_sum = _add_int(cr_sum, cr)
+        cw_sum = _add_int(cw_sum, cw)
+        if cost is not None:
+            cost_sum = (cost_sum or 0.0) + cost
 
     parts = [v for v in (inp_sum, out_sum, cr_sum, cw_sum) if v is not None]
     total_tokens = sum(parts) if parts else None
@@ -263,6 +275,40 @@ def parse_omp_events(events_text: str) -> tuple[RunUsage, float | None]:
         total_tokens=total_tokens,
     )
     return usage, cost_sum
+
+
+def _signal_process_group(proc: asyncio.subprocess.Process, sig: int) -> None:
+    if proc.returncode is not None:
+        return
+    if os.name == "posix" and proc.pid is not None:
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+    try:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+    except ProcessLookupError:
+        pass
+
+
+async def _terminate_process_group(proc: asyncio.subprocess.Process) -> tuple[bytes, bytes]:
+    _signal_process_group(proc, signal.SIGTERM)
+    try:
+        return await asyncio.wait_for(proc.communicate(), timeout=TERMINATE_GRACE_SECONDS)
+    except TimeoutError:
+        _signal_process_group(proc, signal.SIGKILL)
+        try:
+            return await asyncio.wait_for(proc.communicate(), timeout=TERMINATE_GRACE_SECONDS)
+        except TimeoutError:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            return b"", b""
 
 
 async def run_candidate(
@@ -308,10 +354,12 @@ async def run_candidate(
             session_dir=session_dir,
         )
         timed_out = False
+        spawn_kwargs: dict[str, Any] = {"start_new_session": True} if os.name == "posix" else {}
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **spawn_kwargs,
         )
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
@@ -319,14 +367,15 @@ async def run_candidate(
             )
         except TimeoutError:
             timed_out = True
-            proc.terminate()
-            try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    proc.communicate(), timeout=5.0
-                )
-            except TimeoutError:
-                proc.kill()
-                stdout_bytes, stderr_bytes = await proc.communicate()
+            stdout_bytes, stderr_bytes = await _terminate_process_group(proc)
+        except BaseException:
+            if proc.returncode is None:
+                try:
+                    await _terminate_process_group(proc)
+                except BaseException:
+                    _signal_process_group(proc, signal.SIGKILL)
+                    raise
+            raise
 
         duration = round(time.monotonic() - t0, 3)
         finished_dt = datetime.now(UTC).astimezone()

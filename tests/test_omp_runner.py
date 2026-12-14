@@ -1,4 +1,7 @@
+import asyncio
 import json
+import os
+import signal
 import stat
 from pathlib import Path
 
@@ -112,6 +115,55 @@ def test_parse_omp_events_defensive_fields():
     empty_usage, empty_cost = parse_omp_events('{"type": "message"}\n')
     assert empty_usage.input_tokens is None
     assert empty_cost is None
+
+
+def test_parse_omp_events_prevents_double_counting_nested_messages_and_cost():
+    events = "\n".join(
+        [
+            json.dumps(
+                {
+                    "type": "turn_end",
+                    "cost_usd": 0.01,
+                    "message": {
+                        "cost_usd": 0.01,
+                        "usage": {
+                            "input_tokens": 100,
+                            "output_tokens": 50,
+                            "cost": {"total": 0.01},
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "agent_end",
+                    "cost_usd": 0.025,
+                    "usage": {
+                        "input": 200,
+                        "output": 80,
+                        "cacheRead": 40,
+                        "cost": {"total": 0.025},
+                    },
+                    "messages": [
+                        {
+                            "cost_usd": 0.01,
+                            "usage": {"input_tokens": 100, "output_tokens": 50},
+                        },
+                        {
+                            "cost_usd": 0.015,
+                            "usage": {"input_tokens": 100, "output_tokens": 30},
+                        },
+                    ],
+                }
+            ),
+        ]
+    )
+    usage, cost = parse_omp_events(events)
+    assert usage.input_tokens == 300
+    assert usage.output_tokens == 130
+    assert usage.cache_read_tokens == 40
+    assert usage.total_tokens == 470
+    assert cost == pytest.approx(0.035)
 
 
 def test_validate_omp_models(tmp_path: Path):
@@ -327,3 +379,81 @@ sys.exit(0)
     )
     assert res_to.status == "timeout"
     assert "hard timeout" in (res_to.error or "")
+
+
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+async def test_run_candidate_sigkill_escalation_and_cancel_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pid_file = tmp_path / "pids.json"
+    fake_omp = tmp_path / "omp"
+    fake_omp.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"])
+with open({str(pid_file)!r}, "w", encoding="utf-8") as fh:
+    json.dump({{"parent": os.getpid(), "child": child.pid}}, fh)
+time.sleep(30)
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IEXEC)
+
+    out_dir = tmp_path / "output"
+    ev = _make_eval()
+    defaults = DefaultsConfig()
+
+    monkeypatch.setattr("fair_eval.omp_runner.TERMINATE_GRACE_SECONDS", 0.1)
+    monkeypatch.setattr("fair_eval.omp_runner.parse_duration_seconds", lambda _v: -59.5)
+
+    res_to, _ = await run_candidate(
+        _make_model(slug="m-sigkill", model="prov/sigkill"),
+        ev,
+        defaults,
+        out_dir,
+        omp_bin=str(fake_omp),
+    )
+    assert res_to.status == "timeout"
+    assert res_to.exit_code == -signal.SIGKILL
+    pids = json.loads(pid_file.read_text(encoding="utf-8"))
+    await asyncio.sleep(0.05)
+    assert not _is_pid_alive(pids["parent"])
+    assert not _is_pid_alive(pids["child"])
+
+    # Cancellation cleanup test
+    pid_file.unlink()
+    monkeypatch.setattr("fair_eval.omp_runner.parse_duration_seconds", lambda _v: 10.0)
+    task = asyncio.create_task(
+        run_candidate(
+            _make_model(slug="m-cancel", model="prov/cancel"),
+            ev,
+            defaults,
+            out_dir,
+            omp_bin=str(fake_omp),
+        )
+    )
+    for _ in range(50):
+        if pid_file.exists():
+            break
+        await asyncio.sleep(0.05)
+    assert pid_file.exists()
+    cancel_pids = json.loads(pid_file.read_text(encoding="utf-8"))
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    await asyncio.sleep(0.05)
+    assert not _is_pid_alive(cancel_pids["parent"])
+    assert not _is_pid_alive(cancel_pids["child"])
