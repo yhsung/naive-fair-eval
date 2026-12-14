@@ -17,7 +17,18 @@ from fair_eval.config import (
     load_benchmark_config,
     load_eval_config,
 )
-from fair_eval.io_utils import atomic_write_json, ensure_within_dir, parse_duration_seconds
+from fair_eval.io_utils import (
+    allocate_next_trial_dir,
+    atomic_write_json,
+    ensure_within_dir,
+    format_trial_id,
+    latest_trial_id,
+    list_trial_dirs,
+    parse_duration_seconds,
+    parse_trial_id,
+    resolve_trial_dir,
+    validate_trial_selector,
+)
 
 
 def test_parse_duration_seconds():
@@ -188,3 +199,69 @@ def test_effective_helpers_and_thinking_validation(tmp_path: Path):
     assert ensure_within_dir(root, root) == root.resolve()
     with pytest.raises(ValueError):
         ensure_within_dir(sibling, root)
+
+
+def test_trial_id_helpers_and_monotonic_allocation(tmp_path: Path):
+    import os
+
+    assert format_trial_id(1) == "001"
+    assert format_trial_id(12) == "012"
+    assert format_trial_id(1000) == "1000"
+    assert parse_trial_id("1") == "001"
+    assert parse_trial_id(" 042 ") == "042"
+    for bad_int in (0, -1, True):
+        with pytest.raises(ValueError):
+            format_trial_id(bad_int)
+    for bad_str in ("", "0", "000", "-5", "abc", "../001", "001/sub"):
+        with pytest.raises(ValueError):
+            parse_trial_id(bad_str)
+
+    out_dir = tmp_path / "output"
+    assert list_trial_dirs(out_dir) == []
+    assert latest_trial_id(out_dir) is None
+
+    # No trials yet -> create_new=False raises FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        resolve_trial_dir(out_dir, None, create_new=False)
+    with pytest.raises(FileNotFoundError):
+        resolve_trial_dir(out_dir, "latest", create_new=False)
+    with pytest.raises(FileNotFoundError):
+        validate_trial_selector(out_dir, "latest")
+
+    # Non-trial directories and symlinks are ignored by trial discovery
+    out_dir.mkdir(parents=True)
+    (out_dir / "_references").mkdir()
+    (out_dir / "legacy-model").mkdir()
+    os.symlink(tmp_path, out_dir / "999")
+
+    t1_id, t1_dir = allocate_next_trial_dir(out_dir)
+    assert (t1_id, t1_dir) == ("001", (out_dir / "001").resolve())
+    t2_id, t2_dir = allocate_next_trial_dir(out_dir)
+    assert (t2_id, t2_dir) == ("002", (out_dir / "002").resolve())
+
+    # Gap preservation: if 005 exists (and 001..002), next is 006
+    (out_dir / "005").mkdir()
+    t3_id, t3_dir = allocate_next_trial_dir(out_dir)
+    assert (t3_id, t3_dir) == ("006", (out_dir / "006").resolve())
+    assert [n for n, _ in list_trial_dirs(out_dir)] == [1, 2, 5, 6]
+    assert latest_trial_id(out_dir) == "006"
+
+    # Explicit selector resolves normalized IDs and 'latest'
+    assert resolve_trial_dir(out_dir, "1", create_new=False) == ("001", (out_dir / "001").resolve())
+    assert resolve_trial_dir(out_dir, "latest", create_new=False) == ("006", (out_dir / "006").resolve())
+
+    # Unpadded existing directory '7' matches '--trial 007'
+    (out_dir / "7").mkdir()
+    assert resolve_trial_dir(out_dir, "007", create_new=False) == ("7", (out_dir / "7").resolve())
+
+    # Missing explicit trial: create_new=False errors; create_new=True creates
+    with pytest.raises(FileNotFoundError):
+        resolve_trial_dir(out_dir, "010", create_new=False)
+    assert resolve_trial_dir(out_dir, "10", create_new=True) == ("010", (out_dir / "010").resolve())
+
+    # Symlink or regular file at trial path is rejected
+    with pytest.raises(ValueError, match="symlink"):
+        resolve_trial_dir(out_dir, "999", create_new=False)
+    (out_dir / "011").write_text("not a dir", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a directory"):
+        validate_trial_selector(out_dir, "11")

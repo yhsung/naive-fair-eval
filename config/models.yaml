@@ -5,7 +5,7 @@ defaults:
   thinking: null
 
 judge:
-  model: "github-copilot/claude-sonnet-5.5"
+  model: "google/gemini-4-hydrogen"
   thinking: "high"
   max_time: "5m"
   max_cost: 1.0

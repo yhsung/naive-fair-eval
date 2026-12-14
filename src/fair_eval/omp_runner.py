@@ -48,6 +48,7 @@ class RunUsage(BaseModel):
 
 class RunResult(BaseModel):
     schema_version: int = 1
+    trial_id: str | None = None
     model_slug: str
     model_id: str
     thinking: str | None = None
@@ -326,6 +327,7 @@ async def run_candidate(
     omp_bin: str = "omp",
     force: bool = False,
     omp_version: str | None = None,
+    trial_id: str | None = None,
 ) -> tuple[RunResult, bool]:
     """Run one sterile candidate evaluation in a clean workspace and persist `.fair-eval/` metadata."""
     pair_dir = ensure_within_dir(output_dir / model_spec.slug / eval_cfg.slug, output_dir)
@@ -417,6 +419,7 @@ async def run_candidate(
 
     redacted_cmd = cmd[:-1] + ["<prompt>"]
     result = RunResult(
+        trial_id=trial_id,
         model_slug=model_spec.slug,
         model_id=model_spec.model,
         thinking=effective_thinking(model_spec, defaults),
@@ -445,6 +448,7 @@ async def run_matrix(
     concurrency: int | None = None,
     omp_bin: str = "omp",
     force: bool = False,
+    trial_id: str | None = None,
 ) -> list[tuple[RunResult, bool]]:
     """Run all selected `(model, eval)` pairs concurrently up to the configured limit."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -464,6 +468,7 @@ async def run_matrix(
                 omp_bin=omp_bin,
                 force=force,
                 omp_version=omp_ver,
+                trial_id=trial_id,
             )
 
     tasks = [_worker(m, e) for m in models for e in evals]

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>fair-eval Benchmark Report</title>
+  <title>fair-eval Benchmark Report{% if trial_id %} (Trial {{ trial_id }}){% endif %}</title>
   <style>
     :root {
       --bg: #f8fafc;
@@ -56,7 +56,7 @@
 <body>
 <header>
   <h1>fair-eval Benchmark Report</h1>
-  <p>Generated at {{ generated_at }} · Judge: {{ judge_model }} (thinking: {{ judge_thinking or 'default' }})</p>
+  <p>{% if trial_id %}Trial {{ trial_id }} · {% endif %}Generated at {{ generated_at }} · Judge: {{ judge_model }} (thinking: {{ judge_thinking or 'default' }})</p>
 </header>
 <main>
   <section>

@@ -13,11 +13,11 @@
 
 ### 核心設計原則
 1. **嚴格無菌隔離（Sterile Isolation）**：受測模型執行時關閉本機個人設定（skills、rules、context files、extensions、LSP、prewalk），鎖定輔助模型角色（`--smol`、`--slow`、`--plan`）為同一受測模型，並依題目明確限制 `--tools` 白名單。
-2. **工作目錄零汙染**：每個 `(model, evaluation)` 組合都在獨立的 `output/<model-slug>/<eval-slug>/` 空目錄啟動；評測中繼資料（`.fair-eval/`）僅在 `omp` 執行結束後寫入，避免受測模型窺探或受結構干擾。
+2. **工作目錄零汙染**：每個 `(model, evaluation)` 組合都在獨立的 `output/<trial-id>/<model-slug>/<eval-slug>/` 空目錄啟動（`<trial-id>` 為三位數補零單調遞增編號，例如 `001`、`002`）；評測中繼資料（`.fair-eval/`）僅在 `omp` 執行結束後寫入，避免受測模型窺探或受結構干擾。
 3. **階段解耦與斷點續跑**：整個管線拆為 `validate` → `prepare` → `run` → `verify` → `judge` → `report`（並提供 `all` 一鍵串跑）。各階段以 JSON 與圖檔介面解耦，修改評分標準或報表樣式時可單獨重跑 `judge` 或 `report`，不重複消耗受測模型 token。
 4. **可驗證與防幻覺**：針對需對照外部網站風格與即時數據的題目（如 Evaluation 2），於評分前由 `prepare` 擷取一次共用的 Reference 快照；評審階段採**嚴格盲測**並由 Python 端重算加權總分。
 
-> 註：原始需求描述中曾出現 `ouptut/<model>/<slug>`，經確認統一採用正確拼字 `output/<model-slug>/<eval-slug>/`。
+> 註：輸出目錄採用 `output/<trial-id>/<model-slug>/<eval-slug>/`（如 `output/001/<model-slug>/<eval-slug>/`），各 trial 報表置於 `output/<trial-id>/_reports/`，外部基準快照共用存放於 `output/_references/`。
 
 ---
 
@@ -78,10 +78,10 @@ fair-eval/
 | `cli.py` | 解析命令列參數、篩選 `(model, eval)` 矩陣、編排各階段執行 | CLI args, `config/models.yaml`, `evals/*` | 終端機執行摘要與對應退出碼 |
 | `config.py` | 載入與驗證模型清單、Evaluation 定義、slug 安全性與權重總和 | `models.yaml`, `eval.yaml`, `prompt.md` | `BenchmarkConfig`, `EvalConfig` 物件 |
 | `prepare.py` | 使用 Playwright 擷取 `reference_urls` 首屏／全頁截圖與文字摘要 | `EvalConfig.reference_urls` | `output/_references/<eval-slug>/*` |
-| `omp_runner.py` | 在無菌環境下非同步併發呼叫 `omp` 並紀錄執行統計 | `ModelSpec`, `EvalConfig`, `output_dir` | `output/<model>/<slug>/*` + `.fair-eval/run.json`, `omp-events.jsonl`, `stderr.log`, `session.jsonl` |
-| `verifier.py` | 透過本機隨機埠 HTTP server 載入 HTML、偵測錯誤、探測互動並截圖 | `output/<model>/<slug>/*`, `EvalConfig.verify` | `.fair-eval/verify.json`, `.fair-eval/screenshots/*.png` |
-| `judge.py` | 組裝盲測唯讀目錄並呼叫單一 Judge 模型以 `--output-schema` 評分 | 產物原始碼、`verify.json`、截圖、`_references` | `.fair-eval/judge.json` |
-| `reporter.py` | 彙整矩陣結果產生排行榜與視覺對比畫廊 | 所有組合的 `run.json`, `verify.json`, `judge.json` | `output/_reports/{summary.json,leaderboard.md,report.html}` |
+| `omp_runner.py` | 在無菌環境下非同步併發呼叫 `omp` 並紀錄執行統計 | `ModelSpec`, `EvalConfig`, `trial_dir` | `output/<trial-id>/<model>/<slug>/*` + `.fair-eval/run.json`, `omp-events.jsonl`, `stderr.log`, `session.jsonl` |
+| `verifier.py` | 透過本機隨機埠 HTTP server 載入 HTML、偵測錯誤、探測互動並截圖 | `output/<trial-id>/<model>/<slug>/*`, `EvalConfig.verify` | `.fair-eval/verify.json`, `.fair-eval/screenshots/*.png` |
+| `judge.py` | 組裝盲測唯讀目錄並呼叫單一 Judge 模型以 `--output-schema` 評分 | 產物原始碼、`verify.json`、截圖、`output/_references` | `.fair-eval/judge.json` |
+| `reporter.py` | 彙整矩陣結果產生排行榜與視覺對比畫廊 | 指定 trial 下所有組合的 `run.json`, `verify.json`, `judge.json` | `output/<trial-id>/_reports/{summary.json,leaderboard.md,report.html}` |
 
 ---
 
@@ -90,35 +90,36 @@ fair-eval/
 ```text
 output/
 ├── _references/
-│   └── <eval-slug>/                 # prepare 階段擷取的外部基準（僅 Judge 可見，受測模型完全隔離）
+│   └── <eval-slug>/                 # prepare 階段擷取的外部基準（跨 trial 共用，僅 Judge 可見，受測模型完全隔離）
 │       ├── ref-01-viewport.png
 │       ├── ref-01-full.png
 │       ├── ref-01-text.txt
 │       ├── ref-01-meta.json
 │       └── manual_notes.md          # 可選：人工補充的基準說明（prepare 不會覆蓋）
-├── _reports/
-│   ├── summary.json                 # 全矩陣結構化彙整
-│   ├── leaderboard.md               # Markdown 排行榜與費用／性價比摘要
-│   └── report.html                  # 獨立互動式視覺對比畫廊
-└── <model-slug>/
-    └── <eval-slug>/
-        ├── *.html                   # 受測模型於 --cwd 下產生的真實檔案（直接位於此層）
-        └── .fair-eval/              # 僅在 omp 結束後才建立，不讓受測模型看到
-            ├── run.json
-            ├── omp-events.jsonl
-            ├── stderr.log
-            ├── session.jsonl
-            ├── session.html         # 可選：由 omp --export 匯出
-            ├── verify.json
-            ├── screenshots/
-            │   ├── <page-stem>-initial.png
-            │   └── <page-stem>-after-input.png   # 或 -full.png / -hover.png
-            └── judge.json
+└── <trial-id>/                      # 單調遞增三位數 trial 目錄（001, 002, ...）
+    ├── _reports/
+    │   ├── summary.json             # 該 trial 全矩陣結構化彙整
+    │   ├── leaderboard.md           # Markdown 排行榜與費用／性價比摘要
+    │   └── report.html              # 獨立互動式視覺對比畫廊
+    └── <model-slug>/
+        └── <eval-slug>/
+            ├── *.html               # 受測模型於 --cwd 下產生的真實檔案（直接位於此層）
+            └── .fair-eval/          # 僅在 omp 結束後才建立，不讓受測模型看到
+                ├── run.json
+                ├── omp-events.jsonl
+                ├── stderr.log
+                ├── session.jsonl
+                ├── session.html     # 可選：由 omp --export 匯出
+                ├── verify.json
+                ├── screenshots/
+                │   ├── <page-stem>-initial.png
+                │   └── <page-stem>-after-input.png   # 或 -full.png / -hover.png
+                └── judge.json
 ```
 
 ### 無汙染保證機制
-1. **乾淨起點**：執行每個 `(model, eval)` 前，若非斷點續跑跳過，目標目錄 `output/<model-slug>/<eval-slug>/` 必須先清空並建立為 100% 空目錄（在 `--force` 重跑時先清除該次組合目錄再重建）。
-2. **Session 外置**：`omp` 執行期間的 `--session-dir` 指向系統暫存目錄（`tempfile.TemporaryDirectory`），避免執行過程中在 `output/<model-slug>/<eval-slug>/` 出現 `.jsonl` 檔案。
+1. **乾淨起點**：執行每個 `(model, eval)` 前，若非斷點續跑跳過，目標目錄 `output/<trial-id>/<model-slug>/<eval-slug>/` 必須先清空並建立為 100% 空目錄（在 `--force` 重跑時先清除該次組合目錄再重建）。
+2. **Session 外置**：`omp` 執行期間的 `--session-dir` 指向系統暫存目錄（`tempfile.TemporaryDirectory`），避免執行過程中在 `output/<trial-id>/<model-slug>/<eval-slug>/` 出現 `.jsonl` 檔案。
 3. **執行後搬移**：僅當 `omp` 子程序完全結束後，才建立 `.fair-eval/` 並寫入 `run.json`、`omp-events.jsonl`、`stderr.log` 與搬移 `session.jsonl`。
 4. **靜態伺服器隔離**：Stage 2（`verify`）啟動本機 HTTP server 時，阻擋對 `.fair-eval/` 路徑的請求，確保只服務受測模型產生的檔案。
 
@@ -258,6 +259,7 @@ rubric:
   - `--config <path>`：指定模型設定檔（預設 `config/models.yaml`）
   - `--evals-dir <path>`：指定題目目錄（預設 `evals/`）
   - `--output-dir <path>`：指定輸出根目錄（預設 `output/`）
+  - `--trial <id|latest>`：指定 trial 編號（例如 `001` 或 `1`）或 `latest`；`run` / `all` 省略時自動配發下一個單調遞增 trial（`001`, `002`, ...），`verify` / `judge` / `report` 省略時預設指向最新既有 trial
   - `--omp-bin <path>`：指定 `omp` 執行檔路徑（預設 `"omp"`，便於測試注入 mock）
 
 ### 5.2 Stage 0：`prepare`（外部基準快照）
@@ -272,8 +274,8 @@ rubric:
 ### 5.3 Stage 1：`run`（嚴格無菌執行 `omp`）
 
 1. 以 `asyncio.Semaphore(concurrency)` 控制併發。
-2. **斷點續跑檢查**：若 `output/<model>/<slug>/.fair-eval/run.json` 存在且 `status == "ok"` 且未帶 `--force`，直接跳過。
-3. **建立乾淨執行目錄**：建立（或 `--force` 時清空重建）`output/<model-slug>/<eval-slug>/` 與系統暫存目錄 `tmp_session_dir`。
+2. **斷點續跑檢查**：若 `output/<trial-id>/<model>/<slug>/.fair-eval/run.json` 存在且 `status == "ok"` 且未帶 `--force`，直接跳過（需配合 `--trial <id|latest>` 指定既有 trial，否則預設配發新 trial）。
+3. **建立乾淨執行目錄**：建立（或 `--force` 時清空重建）`output/<trial-id>/<model-slug>/<eval-slug>/` 與系統暫存目錄 `tmp_session_dir`。
 4. **組合隔離命令**（透過 `asyncio.create_subprocess_exec` 傳遞陣列參數，不經 shell 展開，且直接傳入 `prompt.md` 純文字內容而不暴露本機 `evals/` 路徑）：
    ```text
    <omp_bin> -p --mode json --auto-approve --no-pty --no-title
@@ -328,10 +330,10 @@ rubric:
 
 1. **前置條件**：僅對 `run.json` 存在（即使 `max_cost` / `timeout` 若有產出 `.html` 仍可檢查並標註）且尚未完成 `verify.json`（或帶 `--force`）的組合執行。
 2. **動態 HTML 檔案發現**：
-   - 遞迴掃描 `output/<model>/<slug>/`（排除 `.fair-eval/`）的所有 `*.html` 檔案。
+   - 遞迴掃描 `output/<trial-id>/<model>/<slug>/`（排除 `.fair-eval/`）的所有 `*.html` 檔案。
    - 若 `expected_keywords` 存在（例如 `["snake", "2048", "flappy"]`），依檔名、`<title>` 與文字內容進行比對，計算關鍵字覆蓋情況；不寫死特定檔名（例如 `flappy_bird.html` 與 `flappy.html` 皆能正確識別）。
 3. **隔離本機靜態伺服器**：
-   - 以 Python `http.server` 綁定 `127.0.0.1:0`（系統自動配置隨機可用埠），根目錄為 `output/<model>/<slug>/`，並自訂 handler 對 `.fair-eval` 路徑直接回傳 `404`。
+   - 以 Python `http.server` 綁定 `127.0.0.1:0`（系統自動配置隨機可用埠），根目錄為 `output/<trial-id>/<model>/<slug>/`，並自訂 handler 對 `.fair-eval` 路徑直接回傳 `404`。
 4. **通用瀏覽器檢查（每個發現的 HTML）**：
    - Viewport `1440x900` 載入頁面，收集 `console.error`、`pageerror`（未捕獲 JS 例外）與 `requestfailed` / 本機 `>=400` 回應。
    - 擷取 `<stem>-initial.png`。
@@ -439,13 +441,13 @@ rubric:
 
 ### 5.6 Stage 4：`report`（排行榜與視覺對比畫廊）
 
-彙整 `output/<model-slug>/<eval-slug>/` 下的 `run.json`、`verify.json`、`judge.json`，產出三份檔案至 `output/_reports/`：
+彙整 `output/<trial-id>/<model-slug>/<eval-slug>/` 下的 `run.json`、`verify.json`、`judge.json`，產出三份檔案至 `output/<trial-id>/_reports/`：
 
-1. **`output/_reports/summary.json`**：包含執行時間、設定摘要、各模型跨題目平均分與總花費、以及所有 `(model, eval)` 明細。
-2. **`output/_reports/leaderboard.md`**：
+1. **`output/<trial-id>/_reports/summary.json`**：包含執行時間、設定摘要、各模型跨題目平均分與總花費、以及所有 `(model, eval)` 明細。
+2. **`output/<trial-id>/_reports/leaderboard.md`**：
    - **總排行榜表**：Model Slug、Thinking、平均加權分、各 Eval 分數、驗收通過率、總耗時（s）、總花費（USD）、性價比（Score / $）。
    - **分題明細表與失敗／異常紀錄**：清楚標示 `timeout`、`max_cost`、`error` 或未執行項目。
-3. **`output/_reports/report.html`**：
+3. **`output/<trial-id>/_reports/report.html`**：
    - 單檔自包含 HTML（使用內嵌 CSS/JS 與 SVG，無外部 CDN 依賴，離線直接開啟可用）。
    - **Quality vs. Cost 散點圖**（內嵌互動 SVG，顯示各模型平均得分與總花費位置）。
    - **並排視覺畫廊**：依 Evaluation 分頁顯示所有模型的 `initial`／互動／hover 截圖縮圖，點擊可放大檢視，並提供直接相對路徑連結（`../<model-slug>/<eval-slug>/<file>.html`）讓使用者一鍵在瀏覽器打開原遊戲或圖表親自體驗。

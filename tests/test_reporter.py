@@ -265,3 +265,31 @@ def test_generate_reports_surfaces_judge_error_and_omits_pass_badge(tmp_path: Pa
     assert "Judge error:" in html_text
     assert "<script>alert(7)</script>" not in html_text
     assert "&lt;script&gt;alert(7)&lt;/script&gt;" in html_text
+
+
+def test_generate_reports_inside_trial_dir_includes_trial_id(tmp_path: Path):
+    trial_dir = tmp_path / "output" / "001"
+    cfg = BenchmarkConfig(
+        judge=JudgeConfig(model="prov/judge"),
+        models=[ModelSpec(slug="m-alpha", model="prov/alpha", thinking="high")],
+    )
+    ev = EvalConfig(
+        slug="arcade-games",
+        title="Arcade",
+        tools=["read", "write"],
+        rubric=[RubricItem(id="q", name="Quality", weight=100, description="Q")],
+        prompt="games",
+    )
+    _seed_pair(trial_dir, "m-alpha", "arcade-games", score=92.0, cost=0.10, passed=True)
+
+    summary_p, md_p, html_p = generate_reports(cfg, [ev], trial_dir, trial_id="001")
+    assert summary_p == trial_dir / "_reports" / "summary.json"
+    summary = json.loads(summary_p.read_text(encoding="utf-8"))
+    assert summary["trial_id"] == "001"
+    assert "- Trial: `001`" in md_p.read_text(encoding="utf-8")
+
+    html_text = html_p.read_text(encoding="utf-8")
+    assert "(Trial 001)" in html_text
+    assert "Trial 001 · Generated at" in html_text
+    assert "../m-alpha/arcade-games/index.html" in html_text
+    assert "../m-alpha/arcade-games/.fair-eval/screenshots/index-initial.png" in html_text

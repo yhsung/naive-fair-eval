@@ -202,16 +202,40 @@ def test_full_pipeline_e2e_with_mock_omp_and_real_playwright(tmp_path: Path):
         )
         assert res.exit_code == 0, res.output
 
-        summary = json.loads((out_dir / "_reports" / "summary.json").read_text(encoding="utf-8"))
+        trial_one = out_dir / "001"
+        summary = json.loads((trial_one / "_reports" / "summary.json").read_text(encoding="utf-8"))
+        assert summary["trial_id"] == "001"
         assert summary["leaderboard"][0]["model_slug"] == "model-good"
         assert summary["leaderboard"][0]["avg_score"] == 90.0
         assert summary["leaderboard"][1]["model_slug"] == "model-broken"
         assert summary["leaderboard"][1]["avg_score"] == 30.0
-        assert (out_dir / "_reports" / "report.html").exists()
+        assert (trial_one / "model-good" / "mini-chart" / "chart.html").exists()
+        assert (trial_one / "_reports" / "report.html").exists()
         assert (out_dir / "_references" / "mini-chart" / "ref-style-viewport.png").exists()
 
-        # Resume check: re-running `run` skips both completed candidates
+        # Resume check: re-running `run --trial 001` skips both completed candidates without creating 002
         res_resume = runner.invoke(
+            app,
+            [
+                "run",
+                "--config",
+                str(cfg_path),
+                "--evals-dir",
+                str(evals_dir),
+                "--output-dir",
+                str(out_dir),
+                "--trial",
+                "001",
+                "--omp-bin",
+                str(mock_omp),
+            ],
+        )
+        assert res_resume.exit_code == 0, res_resume.output
+        assert "skipped" in res_resume.output.lower()
+        assert not (out_dir / "002").exists()
+
+        # Running `run` without `--trial` allocates monotonic trial 002 and executes fresh
+        res_next = runner.invoke(
             app,
             [
                 "run",
@@ -225,8 +249,15 @@ def test_full_pipeline_e2e_with_mock_omp_and_real_playwright(tmp_path: Path):
                 str(mock_omp),
             ],
         )
-        assert res_resume.exit_code == 0, res_resume.output
-        assert "skipped" in res_resume.output.lower()
+        assert res_next.exit_code == 0, res_next.output
+        assert "skipped" not in res_next.output.lower()
+        assert (out_dir / "002" / "model-good" / "mini-chart" / ".fair-eval" / "run.json").exists()
+        run_002 = json.loads(
+            (out_dir / "002" / "model-good" / "mini-chart" / ".fair-eval" / "run.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert run_002["trial_id"] == "002"
     finally:
         srv.shutdown()
         srv.server_close()
@@ -325,6 +356,40 @@ def test_individual_subcommands_and_matrix_filtering(tmp_path: Path):
     out_dir = tmp_path / "output"
     runner = CliRunner()
 
+    # Report with no trials yet fails cleanly
+    no_trials = runner.invoke(
+        app,
+        [
+            "report",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--output-dir",
+            str(out_dir),
+        ],
+    )
+    assert no_trials.exit_code == 1
+    assert "No trial directories" in no_trials.output
+
+    # Invalid --trial exits cleanly with error
+    bad_trial = runner.invoke(
+        app,
+        [
+            "report",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--output-dir",
+            str(out_dir),
+            "--trial",
+            "../bad",
+        ],
+    )
+    assert bad_trial.exit_code == 1
+    assert "Invalid trial ID" in bad_trial.output
+
     # Invalid filter slug exits cleanly with error
     bad_filter = runner.invoke(
         app,
@@ -371,6 +436,7 @@ def test_individual_subcommands_and_matrix_filtering(tmp_path: Path):
         ],
     )
     assert res_run.exit_code == 0, res_run.output
+    assert (out_dir / "001").is_dir()
 
     res_verify = runner.invoke(
         app, ["verify", *common_args, "--models", "model-good", "--evals", "eval-one"]
@@ -399,12 +465,14 @@ def test_individual_subcommands_and_matrix_filtering(tmp_path: Path):
     )
     assert res_report.exit_code == 0, res_report.output
 
-    # --force re-runs instead of skipping
+    # --force with --trial 001 re-runs inside 001 instead of allocating 002
     res_force = runner.invoke(
         app,
         [
             "run",
             *common_args,
+            "--trial",
+            "001",
             "--models",
             "model-good",
             "--evals",
@@ -416,10 +484,13 @@ def test_individual_subcommands_and_matrix_filtering(tmp_path: Path):
     )
     assert res_force.exit_code == 0, res_force.output
     assert "skipped" not in res_force.output.lower()
+    assert not (out_dir / "002").exists()
 
-    assert not (out_dir / "model-broken").exists()
-    assert not (out_dir / "model-good" / "eval-two").exists()
-    summary = json.loads((out_dir / "_reports" / "summary.json").read_text(encoding="utf-8"))
+    trial_one = out_dir / "001"
+    assert not (trial_one / "model-broken").exists()
+    assert not (trial_one / "model-good" / "eval-two").exists()
+    summary = json.loads((trial_one / "_reports" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["trial_id"] == "001"
     assert [row["model_slug"] for row in summary["leaderboard"]] == ["model-good"]
     assert summary["evals"] == ["eval-one"]
 
@@ -458,6 +529,8 @@ def test_cli_handles_playwright_error_with_rich_markup_cleanly(
     assert isinstance(res_prep.exception, SystemExit)
     assert "[bold]markup[/broken]" in res_prep.output
     assert "Traceback" not in res_prep.output
+
+    (out_dir / "001").mkdir(parents=True)
 
     async def _boom_verify(*args, **kwargs):
         raise AsyncPlaywrightError("Verify error [bold]markup[/broken] in verify")

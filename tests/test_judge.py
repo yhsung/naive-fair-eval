@@ -432,3 +432,79 @@ def test_stage_blind_bundle_blocks_symlinks_and_redacts_error_paths(tmp_path: Pa
     assert len(summary_obj["pages"][0]["console_errors"]) == 1
     assert len(summary_obj["pages"][0]["page_errors"]) == 1
     assert len(summary_obj["pages"][0]["failed_requests"]) == 1
+
+
+async def test_judge_candidate_uses_shared_references_root_under_trial_dir(tmp_path: Path):
+    out_root = tmp_path / "output"
+    trial_dir = out_root / "001"
+    ev = _sample_eval()
+    model_spec = ModelSpec(slug="secret-trial-model", model="prov/secret-t", thinking="high")
+    pair_dir = trial_dir / model_spec.slug / ev.slug
+    shots = pair_dir / ".fair-eval" / "screenshots"
+    shots.mkdir(parents=True)
+    (pair_dir / "snake.html").write_text("<h1>Snake</h1>", encoding="utf-8")
+    (shots / "snake-initial.png").write_bytes(b"PNG")
+    (pair_dir / ".fair-eval" / "verify.json").write_text(
+        _sample_verify(
+            pages=[
+                PageVerifyResult(
+                    path="snake.html",
+                    title="Snake",
+                    console_errors=[f"Error in {pair_dir}/app.js"],
+                    page_errors=[],
+                    failed_requests=[],
+                    blank_screen=False,
+                    dom_metrics={"canvas_count": 1},
+                    screenshots={"initial": ".fair-eval/screenshots/snake-initial.png"},
+                )
+            ]
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+
+    refs_dir = out_root / "_references" / ev.slug
+    refs_dir.mkdir(parents=True)
+    (refs_dir / "manual_notes.md").write_text("Shared reference note", encoding="utf-8")
+    (refs_dir / "ref-shared-viewport.png").write_bytes(b"PNG-REF")
+
+    fake_omp = tmp_path / "omp"
+    fake_omp.write_text(
+        """#!/usr/bin/env python3
+import json, pathlib, sys
+cwd = pathlib.Path(next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--cwd=")))
+prompt = sys.argv[-1]
+assert "secret-trial-model" not in prompt
+assert (cwd / "references" / "manual_notes.md").exists()
+verify_text = (cwd / "verify_summary.json").read_text(encoding="utf-8")
+assert "secret-trial-model" not in verify_text
+assert str(cwd) not in verify_text
+cid = "Candidate-" + prompt.split("Candidate-")[1].split()[0].strip(".,:")
+out = {
+    "candidate_id": cid,
+    "scores": [
+        {"criterion_id": "comp", "score": 8.0, "evidence": "ok"},
+        {"criterion_id": "fun", "score": 9.0, "evidence": "great"},
+    ],
+    "strengths": ["clean"],
+    "weaknesses": [],
+    "overall_comment": "solid",
+}
+print(json.dumps({"type": "yield", "data": out, "cost_usd": 0.02}))
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IEXEC)
+
+    res, skipped = await judge_candidate(
+        model_spec=model_spec,
+        eval_cfg=ev,
+        judge_cfg=JudgeConfig(model="prov/judge", thinking="high"),
+        output_dir=trial_dir,
+        omp_bin=str(fake_omp),
+        references_root=out_root,
+    )
+    assert not skipped
+    assert res.error is None
+    assert res.weighted_total == 86.0
+    assert (pair_dir / ".fair-eval" / "judge.json").exists()

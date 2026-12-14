@@ -168,6 +168,7 @@ def _build_markdown(
     evals: list[EvalConfig],
     leaderboard: list[dict[str, Any]],
     by_eval: dict[str, list[dict[str, Any]]],
+    trial_id: str | None = None,
 ) -> str:
     """Render the Markdown leaderboard and failure/anomaly summary."""
     headers = [
@@ -184,6 +185,7 @@ def _build_markdown(
     md_lines = [
         "# fair-eval Leaderboard",
         "",
+        *( [f"- Trial: `{trial_id}`"] if trial_id is not None else [] ),
         f"- Generated: `{generated_at}`",
         f"- Judge: `{config.judge.model}` (thinking: `{config.judge.thinking}`)",
         "",
@@ -273,6 +275,7 @@ def generate_reports(
     evals: list[EvalConfig],
     output_dir: Path,
     models: list[ModelSpec] | None = None,
+    trial_id: str | None = None,
 ) -> tuple[Path, Path, Path]:
     """Aggregate run/verify/judge artifacts into summary.json, leaderboard.md, and report.html."""
     reports_dir = output_dir / "_reports"
@@ -284,6 +287,7 @@ def generate_reports(
 
     summary = {
         "schema_version": 1,
+        "trial_id": trial_id,
         "generated_at": generated_at,
         "judge": config.judge.model_dump(),
         "evals": [ev.slug for ev in evals],
@@ -294,7 +298,10 @@ def generate_reports(
     atomic_write_json(summary_path, summary)
 
     md_path = reports_dir / "leaderboard.md"
-    atomic_write_text(md_path, _build_markdown(generated_at, config, evals, leaderboard, by_eval))
+    atomic_write_text(
+        md_path,
+        _build_markdown(generated_at, config, evals, leaderboard, by_eval, trial_id=trial_id),
+    )
 
     chart_points, max_cost = _compute_chart_points(leaderboard)
     env = Environment(
@@ -303,6 +310,7 @@ def generate_reports(
     )
     template = env.get_template("report.html.j2")
     html_content = template.render(
+        trial_id=trial_id,
         generated_at=generated_at,
         judge_model=config.judge.model,
         judge_thinking=config.judge.thinking,

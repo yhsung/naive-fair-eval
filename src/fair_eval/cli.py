@@ -24,6 +24,7 @@ from fair_eval.config import (
     load_all_evals,
     load_benchmark_config,
 )
+from fair_eval.io_utils import resolve_trial_dir, validate_trial_selector
 from fair_eval.judge import JudgeResult, judge_matrix
 from fair_eval.omp_runner import RunResult, run_matrix, validate_omp_models
 from fair_eval.prepare import ReferenceCaptureMeta, prepare_all
@@ -42,6 +43,16 @@ ConcurrencyOption = Annotated[
     int | None, typer.Option("--concurrency", help="Override defaults.concurrency")
 ]
 OmpBinOption = Annotated[str, typer.Option("--omp-bin", help="omp executable path")]
+TrialOption = Annotated[
+    str | None,
+    typer.Option(
+        "--trial",
+        help=(
+            "Trial ID (e.g. '001' or '1') or 'latest'. "
+            "`run`/`all` allocate next trial if omitted; `verify`/`judge`/`report` default to latest."
+        ),
+    ),
+]
 
 
 @contextlib.contextmanager
@@ -112,8 +123,9 @@ def _print_prepare_summary(res: dict[str, list[ReferenceCaptureMeta]]) -> None:
             console.print(f"  [yellow]Warning:[/yellow] {escape(w)}")
 
 
-def _print_run_summary(results: list[tuple[RunResult, bool]]) -> None:
-    table = Table(title="Run Summary")
+def _print_run_summary(results: list[tuple[RunResult, bool]], trial_id: str | None = None) -> None:
+    title = f"Run Summary (Trial {trial_id})" if trial_id else "Run Summary"
+    table = Table(title=title)
     table.add_column("Model")
     table.add_column("Eval")
     table.add_column("Status")
@@ -183,6 +195,7 @@ def run(
     config: ConfigOption = Path("config/models.yaml"),
     evals_dir: EvalsDirOption = Path("evals"),
     output_dir: OutputDirOption = Path("output"),
+    trial: TrialOption = None,
     models: ModelsOption = None,
     evals: EvalsOption = None,
     concurrency: ConcurrencyOption = None,
@@ -192,18 +205,21 @@ def run(
     """Execute model x evaluation matrix under sterile omp isolation."""
     with _cli_error_guard():
         cfg, sel_models, sel_evals = _load_selected(config, evals_dir, models, evals)
+        trial_id, trial_dir = resolve_trial_dir(output_dir, trial, create_new=True)
+        console.print(f"Trial [bold]{escape(trial_id)}[/bold] ({escape(str(trial_dir))})")
         results = asyncio.run(
             run_matrix(
                 config=cfg,
                 models=sel_models,
                 evals=sel_evals,
-                output_dir=output_dir,
+                output_dir=trial_dir,
                 concurrency=concurrency,
                 omp_bin=omp_bin,
                 force=force,
+                trial_id=trial_id,
             )
         )
-        _print_run_summary(results)
+        _print_run_summary(results, trial_id=trial_id)
 
 
 @app.command()
@@ -211,6 +227,7 @@ def verify(
     config: ConfigOption = Path("config/models.yaml"),
     evals_dir: EvalsDirOption = Path("evals"),
     output_dir: OutputDirOption = Path("output"),
+    trial: TrialOption = None,
     models: ModelsOption = None,
     evals: EvalsOption = None,
     force: Annotated[bool, typer.Option("--force", help="Re-verify completed candidates")] = False,
@@ -218,7 +235,9 @@ def verify(
     """Verify generated HTML artifacts with Playwright Chromium and capture screenshots."""
     with _cli_error_guard():
         _, sel_models, sel_evals = _load_selected(config, evals_dir, models, evals)
-        results = asyncio.run(verify_matrix(sel_models, sel_evals, output_dir, force=force))
+        trial_id, trial_dir = resolve_trial_dir(output_dir, trial, create_new=False)
+        console.print(f"Trial [bold]{escape(trial_id)}[/bold] ({escape(str(trial_dir))})")
+        results = asyncio.run(verify_matrix(sel_models, sel_evals, trial_dir, force=force))
         _print_verify_summary(results)
 
 
@@ -227,6 +246,7 @@ def judge(
     config: ConfigOption = Path("config/models.yaml"),
     evals_dir: EvalsDirOption = Path("evals"),
     output_dir: OutputDirOption = Path("output"),
+    trial: TrialOption = None,
     models: ModelsOption = None,
     evals: EvalsOption = None,
     force: Annotated[bool, typer.Option("--force", help="Re-judge verified candidates")] = False,
@@ -235,8 +255,18 @@ def judge(
     """Run blind multimodal LLM-as-a-Judge scoring."""
     with _cli_error_guard():
         cfg, sel_models, sel_evals = _load_selected(config, evals_dir, models, evals)
+        trial_id, trial_dir = resolve_trial_dir(output_dir, trial, create_new=False)
+        console.print(f"Trial [bold]{escape(trial_id)}[/bold] ({escape(str(trial_dir))})")
         results = asyncio.run(
-            judge_matrix(cfg, sel_models, sel_evals, output_dir, omp_bin=omp_bin, force=force)
+            judge_matrix(
+                cfg,
+                sel_models,
+                sel_evals,
+                trial_dir,
+                omp_bin=omp_bin,
+                force=force,
+                references_root=output_dir,
+            )
         )
         _print_judge_summary(results)
 
@@ -246,15 +276,22 @@ def report(
     config: ConfigOption = Path("config/models.yaml"),
     evals_dir: EvalsDirOption = Path("evals"),
     output_dir: OutputDirOption = Path("output"),
+    trial: TrialOption = None,
     models: ModelsOption = None,
     evals: EvalsOption = None,
 ) -> None:
     """Generate summary.json, leaderboard.md, and standalone report.html."""
     with _cli_error_guard():
         cfg, sel_models, sel_evals = _load_selected(config, evals_dir, models, evals)
-        summary_p, md_p, html_p = generate_reports(cfg, sel_evals, output_dir, models=sel_models)
+        trial_id, trial_dir = resolve_trial_dir(output_dir, trial, create_new=False)
+        summary_p, md_p, html_p = generate_reports(
+            cfg, sel_evals, trial_dir, models=sel_models, trial_id=trial_id
+        )
         console.print(
-            f"Reports written:\n- {escape(str(summary_p))}\n- {escape(str(md_p))}\n- {escape(str(html_p))}"
+            f"Reports written (Trial [bold]{escape(trial_id)}[/bold]):\n"
+            f"- {escape(str(summary_p))}\n"
+            f"- {escape(str(md_p))}\n"
+            f"- {escape(str(html_p))}"
         )
 
 
@@ -263,28 +300,39 @@ async def _run_all_stages(
     sel_models: list[ModelSpec],
     sel_evals: list[EvalConfig],
     output_dir: Path,
+    trial: str | None,
     concurrency: int | None,
     omp_bin: str,
     force: bool,
-) -> None:
+) -> tuple[str, Path]:
     prep_res = await prepare_all(sel_evals, output_dir, force=force)
     _print_prepare_summary(prep_res)
+    trial_id, trial_dir = resolve_trial_dir(output_dir, trial, create_new=True)
+    console.print(f"Trial [bold]{escape(trial_id)}[/bold] ({escape(str(trial_dir))})")
     run_res = await run_matrix(
         config=cfg,
         models=sel_models,
         evals=sel_evals,
-        output_dir=output_dir,
+        output_dir=trial_dir,
         concurrency=concurrency,
         omp_bin=omp_bin,
         force=force,
+        trial_id=trial_id,
     )
-    _print_run_summary(run_res)
-    verify_res = await verify_matrix(sel_models, sel_evals, output_dir, force=force)
+    _print_run_summary(run_res, trial_id=trial_id)
+    verify_res = await verify_matrix(sel_models, sel_evals, trial_dir, force=force)
     _print_verify_summary(verify_res)
     judge_res = await judge_matrix(
-        cfg, sel_models, sel_evals, output_dir, omp_bin=omp_bin, force=force
+        cfg,
+        sel_models,
+        sel_evals,
+        trial_dir,
+        omp_bin=omp_bin,
+        force=force,
+        references_root=output_dir,
     )
     _print_judge_summary(judge_res)
+    return trial_id, trial_dir
 
 
 @app.command("all")
@@ -292,6 +340,7 @@ def run_all(
     config: ConfigOption = Path("config/models.yaml"),
     evals_dir: EvalsDirOption = Path("evals"),
     output_dir: OutputDirOption = Path("output"),
+    trial: TrialOption = None,
     models: ModelsOption = None,
     evals: EvalsOption = None,
     concurrency: ConcurrencyOption = None,
@@ -301,21 +350,25 @@ def run_all(
     """Run validate -> prepare -> run -> verify -> judge -> report end-to-end."""
     with _cli_error_guard():
         cfg, sel_models, sel_evals = _load_selected(config, evals_dir, models, evals)
+        validate_trial_selector(output_dir, trial)
         _run_validate(cfg.model_copy(update={"models": sel_models}), omp_bin)
-        asyncio.run(
+        trial_id, trial_dir = asyncio.run(
             _run_all_stages(
                 cfg=cfg,
                 sel_models=sel_models,
                 sel_evals=sel_evals,
                 output_dir=output_dir,
+                trial=trial,
                 concurrency=concurrency,
                 omp_bin=omp_bin,
                 force=force,
             )
         )
-        summary_p, md_p, html_p = generate_reports(cfg, sel_evals, output_dir, models=sel_models)
+        summary_p, md_p, html_p = generate_reports(
+            cfg, sel_evals, trial_dir, models=sel_models, trial_id=trial_id
+        )
         console.print(
-            f"[green]All stages complete.[/green]\n"
+            f"[green]All stages complete (Trial {escape(trial_id)}).[/green]\n"
             f"- {escape(str(summary_p))}\n"
             f"- {escape(str(md_p))}\n"
             f"- {escape(str(html_p))}"

@@ -232,13 +232,23 @@ sys.exit(0)
     defaults = DefaultsConfig()
 
     res1, skipped1 = await run_candidate(
-        _make_model(), ev, defaults, out_dir, omp_bin=str(fake_omp), force=False, omp_version="19.5.1"
+        _make_model(),
+        ev,
+        defaults,
+        out_dir,
+        omp_bin=str(fake_omp),
+        force=False,
+        omp_version="19.5.1",
+        trial_id="001",
     )
     assert not skipped1
     assert res1.status == "ok"
+    assert res1.trial_id == "001"
     assert res1.files_created == ["index.html"]
     assert res1.cost_usd == pytest.approx(0.02)
     assert (out_dir / "m-high" / "demo-eval" / ".fair-eval" / "session.jsonl").exists()
+    run_meta = json.loads((out_dir / "m-high" / "demo-eval" / ".fair-eval" / "run.json").read_text())
+    assert run_meta["trial_id"] == "001"
 
     res2, skipped2 = await run_candidate(
         _make_model(), ev, defaults, out_dir, omp_bin=str(fake_omp), force=False

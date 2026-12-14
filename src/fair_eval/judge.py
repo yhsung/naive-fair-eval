@@ -368,6 +368,7 @@ async def judge_candidate(
     output_dir: Path,
     omp_bin: str = "omp",
     force: bool = False,
+    references_root: Path | None = None,
 ) -> tuple[JudgeResult, bool]:
     """Run blind multimodal Judge evaluation for a single `(model, eval)` candidate pair."""
     pair_dir = ensure_within_dir(output_dir / model_spec.slug / eval_cfg.slug, output_dir)
@@ -424,7 +425,8 @@ async def judge_candidate(
         return skipped_res, False
 
     candidate_id = f"Candidate-{uuid.uuid4().hex[:8]}"
-    references_dir = output_dir / "_references" / eval_cfg.slug
+    ref_base = references_root if references_root is not None else output_dir
+    references_dir = ensure_within_dir(ref_base / "_references" / eval_cfg.slug, ref_base)
     schema_obj = build_judge_schema(eval_cfg)
     weight_map = {r.id: r.weight for r in eval_cfg.rubric}
     hard_timeout = parse_duration_seconds(judge_cfg.max_time) + 60.0
@@ -549,6 +551,7 @@ async def judge_matrix(
     output_dir: Path,
     omp_bin: str = "omp",
     force: bool = False,
+    references_root: Path | None = None,
 ) -> list[tuple[str, str, JudgeResult, bool]]:
     """Judge all selected `(model, eval)` pairs sequentially."""
     results: list[tuple[str, str, JudgeResult, bool]] = []
@@ -561,6 +564,7 @@ async def judge_matrix(
                 output_dir=output_dir,
                 omp_bin=omp_bin,
                 force=force,
+                references_root=references_root,
             )
             results.append((m.slug, ev.slug, res, skipped))
     return results
