@@ -1,0 +1,424 @@
+import json
+import stat
+import threading
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from typer.testing import CliRunner
+
+from fair_eval.cli import app, check_playwright_chromium
+
+
+class _QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+
+def _write_mock_omp(path: Path) -> Path:
+    path.write_text(
+        """#!/usr/bin/env python3
+import json
+import pathlib
+import sys
+
+if sys.argv[1:3] == ["models", "--json"]:
+    print(json.dumps({"models": [
+        {"selector": "mock/good", "id": "good", "thinking": ["high"]},
+        {"selector": "mock/broken", "id": "broken", "thinking": ["low"]},
+        {"selector": "mock/judge", "id": "judge", "thinking": ["high"]},
+    ]}))
+    sys.exit(0)
+
+if sys.argv[1:2] == ["--version"]:
+    print("omp/19.5.1")
+    sys.exit(0)
+
+args = sys.argv[1:]
+model = next(a.split("=", 1)[1] for a in args if a.startswith("--model="))
+cwd = pathlib.Path(next(a.split("=", 1)[1] for a in args if a.startswith("--cwd=")))
+sess = pathlib.Path(next(a.split("=", 1)[1] for a in args if a.startswith("--session-dir=")))
+sess.mkdir(parents=True, exist_ok=True)
+(sess / "s.jsonl").write_text("{}\\n", encoding="utf-8")
+
+if model == "mock/judge":
+    prompt = args[-1]
+    assert "model-good" not in prompt and "model-broken" not in prompt
+    assert "mock/good" not in prompt and "mock/broken" not in prompt
+    cid = "Candidate-" + prompt.split("Candidate-")[1].split()[0].strip(".,:")
+    verify = json.loads((cwd / "verify_summary.json").read_text())
+    score_val = 9.0 if verify["passed"] else 3.0
+    out = {
+        "candidate_id": cid,
+        "scores": [
+            {"criterion_id": "acc", "score": score_val, "evidence": "checked"},
+            {"criterion_id": "ux", "score": score_val, "evidence": "checked"},
+        ],
+        "strengths": ["ok"],
+        "weaknesses": [] if verify["passed"] else ["js error"],
+        "overall_comment": "done",
+    }
+    print(json.dumps({"type": "yield", "data": out, "cost_usd": 0.01}))
+    sys.exit(0)
+
+if model == "mock/good":
+    (cwd / "chart.html").write_text(
+        "<html><head><title>Good</title></head><body>"
+        "<svg width='400' height='200'>"
+        "<circle cx='200' cy='100' r='40' fill='blue'/>"
+        "</svg></body></html>",
+        encoding="utf-8",
+    )
+    print(
+        json.dumps(
+            {
+                "type": "result",
+                "usage": {"input_tokens": 100, "output_tokens": 50},
+                "cost_usd": 0.05,
+            }
+        )
+    )
+    sys.exit(0)
+
+if model == "mock/broken":
+    (cwd / "chart.html").write_text(
+        "<html><head><title>Bad</title></head><body><script>throwBoom();</script></body></html>",
+        encoding="utf-8",
+    )
+    print(
+        json.dumps(
+            {
+                "type": "result",
+                "usage": {"input_tokens": 100, "output_tokens": 50},
+                "cost_usd": 0.04,
+            }
+        )
+    )
+    sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return path
+
+
+def _write_two_model_config(cfg_path: Path) -> None:
+    cfg_path.write_text(
+        """
+defaults:
+  max_time: "2m"
+  max_cost: 1.0
+  concurrency: 2
+judge:
+  model: "mock/judge"
+  thinking: "high"
+  max_time: "2m"
+  max_cost: 1.0
+models:
+  - slug: "model-good"
+    model: "mock/good"
+    thinking: "high"
+  - slug: "model-broken"
+    model: "mock/broken"
+    thinking: "low"
+""",
+        encoding="utf-8",
+    )
+
+
+def _write_mini_chart_eval(eval_dir: Path, port: int | None = None) -> None:
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "prompt.md").write_text("Draw a chart", encoding="utf-8")
+    refs_block = (
+        f"""reference_urls:
+  - id: "style"
+    url: "http://127.0.0.1:{port}/style.html"
+    description: "Style ref"
+"""
+        if port is not None
+        else "reference_urls: []\n"
+    )
+    (eval_dir / "eval.yaml").write_text(
+        f"""
+slug: "{eval_dir.name}"
+title: "Mini Chart"
+tools: ["read", "write"]
+{refs_block}verify:
+  profile: "data_chart"
+  expected_html_count: 1
+rubric:
+  - id: "acc"
+    name: "Accuracy"
+    weight: 50
+    description: "Data accuracy"
+  - id: "ux"
+    name: "UX"
+    weight: 50
+    description: "Chart UX"
+""",
+        encoding="utf-8",
+    )
+
+
+def test_full_pipeline_e2e_with_mock_omp_and_real_playwright(tmp_path: Path):
+    # 1. Start local reference page server
+    ref_site = tmp_path / "ref_site"
+    ref_site.mkdir()
+    (ref_site / "style.html").write_text(
+        "<html><head><title>Ref Style</title></head><body><h1>Reference</h1></body></html>",
+        encoding="utf-8",
+    )
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), partial(_QuietHandler, directory=str(ref_site)))
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        # 2. Setup configs & evals
+        cfg_path = tmp_path / "models.yaml"
+        _write_two_model_config(cfg_path)
+        evals_dir = tmp_path / "evals"
+        _write_mini_chart_eval(evals_dir / "mini-chart", port=port)
+
+        # 3. Mock omp binary supporting models --json, --version, candidate mode, and judge mode
+        mock_omp = _write_mock_omp(tmp_path / "omp")
+
+        out_dir = tmp_path / "output"
+        runner = CliRunner()
+        res = runner.invoke(
+            app,
+            [
+                "all",
+                "--config",
+                str(cfg_path),
+                "--evals-dir",
+                str(evals_dir),
+                "--output-dir",
+                str(out_dir),
+                "--omp-bin",
+                str(mock_omp),
+            ],
+        )
+        assert res.exit_code == 0, res.output
+
+        summary = json.loads((out_dir / "_reports" / "summary.json").read_text(encoding="utf-8"))
+        assert summary["leaderboard"][0]["model_slug"] == "model-good"
+        assert summary["leaderboard"][0]["avg_score"] == 90.0
+        assert summary["leaderboard"][1]["model_slug"] == "model-broken"
+        assert summary["leaderboard"][1]["avg_score"] == 30.0
+        assert (out_dir / "_reports" / "report.html").exists()
+        assert (out_dir / "_references" / "mini-chart" / "ref-style-viewport.png").exists()
+
+        # Resume check: re-running `run` skips both completed candidates
+        res_resume = runner.invoke(
+            app,
+            [
+                "run",
+                "--config",
+                str(cfg_path),
+                "--evals-dir",
+                str(evals_dir),
+                "--output-dir",
+                str(out_dir),
+                "--omp-bin",
+                str(mock_omp),
+            ],
+        )
+        assert res_resume.exit_code == 0, res_resume.output
+        assert "skipped" in res_resume.output.lower()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_validate_command_and_missing_playwright_error(tmp_path: Path, monkeypatch):
+    cfg_path = tmp_path / "models.yaml"
+    _write_two_model_config(cfg_path)
+    evals_dir = tmp_path / "evals"
+    _write_mini_chart_eval(evals_dir / "mini-chart")
+    mock_omp = _write_mock_omp(tmp_path / "omp")
+
+    runner = CliRunner()
+    ok = runner.invoke(
+        app,
+        [
+            "validate",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--omp-bin",
+            str(mock_omp),
+        ],
+    )
+    assert ok.exit_code == 0, ok.output
+    assert "Validation passed" in ok.output
+    assert "Loaded 2 model(s) and 1 eval(s)." in ok.output
+
+    # Missing model in catalog fails validate cleanly
+    bad_cfg = tmp_path / "bad-models.yaml"
+    bad_cfg.write_text(
+        cfg_path.read_text(encoding="utf-8").replace("mock/broken", "mock/nonexistent"),
+        encoding="utf-8",
+    )
+    bad = runner.invoke(
+        app,
+        [
+            "validate",
+            "--config",
+            str(bad_cfg),
+            "--evals-dir",
+            str(evals_dir),
+            "--omp-bin",
+            str(mock_omp),
+        ],
+    )
+    assert bad.exit_code != 0
+    assert "Unresolved models" in bad.output
+
+    # Missing or empty Playwright Chromium binary raises RuntimeError and fails validate
+    class _FakePlaywrightCtx:
+        def __init__(self, exe_path: str) -> None:
+            self._exe_path = exe_path
+
+        def __enter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(executable_path=self._exe_path))
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr("fair_eval.cli.sync_playwright", lambda: _FakePlaywrightCtx(""))
+    with pytest.raises(RuntimeError, match="playwright install chromium"):
+        check_playwright_chromium()
+
+    monkeypatch.setattr(
+        "fair_eval.cli.sync_playwright",
+        lambda: _FakePlaywrightCtx(str(tmp_path / "missing-chromium")),
+    )
+    with pytest.raises(RuntimeError, match="playwright install chromium"):
+        check_playwright_chromium()
+
+    missing_pw = runner.invoke(
+        app,
+        [
+            "validate",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--omp-bin",
+            str(mock_omp),
+        ],
+    )
+    assert missing_pw.exit_code != 0
+    assert "playwright install chromium" in missing_pw.output
+
+
+def test_individual_subcommands_and_matrix_filtering(tmp_path: Path):
+    cfg_path = tmp_path / "models.yaml"
+    _write_two_model_config(cfg_path)
+    evals_dir = tmp_path / "evals"
+    _write_mini_chart_eval(evals_dir / "eval-one")
+    _write_mini_chart_eval(evals_dir / "eval-two")
+    mock_omp = _write_mock_omp(tmp_path / "omp")
+    out_dir = tmp_path / "output"
+    runner = CliRunner()
+
+    # Invalid filter slug exits cleanly with error
+    bad_filter = runner.invoke(
+        app,
+        [
+            "report",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--output-dir",
+            str(out_dir),
+            "--models",
+            "does-not-exist",
+        ],
+    )
+    assert bad_filter.exit_code != 0
+    assert "Unknown model slugs" in bad_filter.output
+
+    # Run each subcommand individually filtered to model-good & eval-one
+    common_args = [
+        "--config",
+        str(cfg_path),
+        "--evals-dir",
+        str(evals_dir),
+        "--output-dir",
+        str(out_dir),
+    ]
+    res_prep = runner.invoke(app, ["prepare", *common_args, "--evals", "eval-one"])
+    assert res_prep.exit_code == 0, res_prep.output
+
+    res_run = runner.invoke(
+        app,
+        [
+            "run",
+            *common_args,
+            "--models",
+            "model-good",
+            "--evals",
+            "eval-one",
+            "--concurrency",
+            "1",
+            "--omp-bin",
+            str(mock_omp),
+        ],
+    )
+    assert res_run.exit_code == 0, res_run.output
+
+    res_verify = runner.invoke(
+        app, ["verify", *common_args, "--models", "model-good", "--evals", "eval-one"]
+    )
+    assert res_verify.exit_code == 0, res_verify.output
+    assert "PASS" in res_verify.output
+
+    res_judge = runner.invoke(
+        app,
+        [
+            "judge",
+            *common_args,
+            "--models",
+            "model-good",
+            "--evals",
+            "eval-one",
+            "--omp-bin",
+            str(mock_omp),
+        ],
+    )
+    assert res_judge.exit_code == 0, res_judge.output
+    assert "90.0" in res_judge.output
+
+    res_report = runner.invoke(
+        app, ["report", *common_args, "--models", "model-good", "--evals", "eval-one"]
+    )
+    assert res_report.exit_code == 0, res_report.output
+
+    # --force re-runs instead of skipping
+    res_force = runner.invoke(
+        app,
+        [
+            "run",
+            *common_args,
+            "--models",
+            "model-good",
+            "--evals",
+            "eval-one",
+            "--force",
+            "--omp-bin",
+            str(mock_omp),
+        ],
+    )
+    assert res_force.exit_code == 0, res_force.output
+    assert "skipped" not in res_force.output.lower()
+
+    assert not (out_dir / "model-broken").exists()
+    assert not (out_dir / "model-good" / "eval-two").exists()
+    summary = json.loads((out_dir / "_reports" / "summary.json").read_text(encoding="utf-8"))
+    assert [row["model_slug"] for row in summary["leaderboard"]] == ["model-good"]
+    assert summary["evals"] == ["eval-one"]
