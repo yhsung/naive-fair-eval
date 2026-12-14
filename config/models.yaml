@@ -1,0 +1,29 @@
+defaults:
+  max_time: "15m"
+  max_cost: 2.0
+  concurrency: 2
+  thinking: null
+
+judge:
+  model: "github-copilot/claude-sonnet-5.5"
+  thinking: "high"
+  max_time: "5m"
+  max_cost: 1.0
+
+models:
+  - slug: "claude-sonnet-5.5-high"
+    model: "github-copilot/claude-sonnet-5.5"
+    thinking: "high"
+    description: "Claude Sonnet 5.5 (High thinking)"
+  - slug: "claude-sonnet-5.5-low"
+    model: "github-copilot/claude-sonnet-5.5"
+    thinking: "low"
+    description: "Claude Sonnet 5.5 (Low thinking)"
+  - slug: "claude-haiku-5.5-high"
+    model: "github-copilot/claude-haiku-5.5"
+    thinking: "high"
+    description: "Claude Haiku 5.5 (High thinking)"
+  - slug: "glm-5.4-high"
+    model: "opencode-go/glm-5.4"
+    thinking: "high"
+    description: "GLM 5.4 via OpenCode Go (High thinking)"

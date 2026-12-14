@@ -1,0 +1,44 @@
+slug: "opencode-go-chart"
+title: "OpenCode Go Intelligence Index vs. Cost per Task Chart"
+tools:
+  - read
+  - write
+  - edit
+  - bash
+  - glob
+  - grep
+  - web_search
+  - eval
+max_time: "15m"
+max_cost: 2.0
+reference_urls:
+  - id: "artificial-analysis-style"
+    url: "https://artificialanalysis.ai/evaluations/artificial-analysis-intelligence-index?models=claude-fable-5-2-high%2Cgpt-6-2-astra-high%2Cgemini-4-carbon%2Cgemini-4-neon-high%2Cgpt-6-2-sol-high%2Cgemini-4-carbon-low%2Cclaude-fable-5-2-low%2Cclaude-opus-5-5-high%2Cgemini-4-hydrogen-high%2Cgpt-6-2-astra-low%2Cgemini-4-neon-low%2Cgpt-6-1-terra-high%2Cclaude-sonnet-5-5-high%2Cmuse-ember-1-1%2Cgpt-6-2-sol-low%2Cclaude-opus-5-5-low%2Cdeepseek-v4-1-flash-1017%2Cclaude-haiku-5-5-high%2Cgpt-6-1-terra-low%2Cqwen3-8-flash-next%2Cglm-5-3-flash%2Cgemini-4-hydrogen-low%2Cclaude-sonnet-5-5-low%2Ctencent-hy4-flash%2Cqwen4-35b-a3b-high%2Cgpt-6-luna-high%2Cclaude-haiku-5-5-low%2Cgpt-6-luna-low"
+    description: "Target Artificial Analysis scatter/Pareto chart styling reference"
+  - id: "opencode-go-models"
+    url: "https://opencode.ai/console/go"
+    description: "Authoritative OpenCode Go model list and pricing"
+verify:
+  profile: "data_chart"
+  expected_html_count: 1
+  expected_keywords: []
+  viewport:
+    width: 1440
+    height: 900
+rubric:
+  - id: "data_accuracy"
+    name: "Data Accuracy & Grounding"
+    weight: 35
+    description: "Covers the real OpenCode Go model list with Intelligence Index and Cost per Task values aligned to reference snapshots rather than fabricated numbers."
+  - id: "aa_style_fidelity"
+    name: "Artificial Analysis Style Fidelity"
+    weight: 30
+    description: "Matches Artificial Analysis visual language: clean light/data-journalism palette, scatter points, Pareto frontier line, clear axis scales/units, and legend."
+  - id: "interactivity_ux"
+    name: "Interactivity & UX"
+    weight: 20
+    description: "Rich hover tooltips with exact metrics, filtering/log-scale/focus controls, non-overlapping labels, and responsive layout."
+  - id: "engineering_quality"
+    name: "Engineering Quality"
+    weight: 15
+    description: "Zero JS/console errors, self-contained HTML rendering reliably offline, clean DOM/chart structure."

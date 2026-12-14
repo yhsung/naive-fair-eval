@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fair-eval"
+version = "0.1.0"
+description = "Isolated, reproducible omp-based LLM evaluation benchmark suite"
+requires-python = ">=3.12"
+dependencies = [
+  "jinja2>=3.1.4",
+  "pillow>=10.4.0",
+  "playwright>=1.49.0",
+  "pydantic>=2.9.0",
+  "pyyaml>=6.0.2",
+  "rich>=13.9.0",
+  "typer>=0.15.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+  "pytest-asyncio>=0.24.0",
+  "ruff>=0.8.0",
+]
+
+[project.scripts]
+fair-eval = "fair_eval.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fair_eval"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

@@ -1,0 +1,39 @@
+slug: "arcade-games"
+title: "Arcade Games Trio (Snake, 2048, Flappy Bird)"
+tools:
+  - read
+  - write
+  - edit
+  - bash
+  - glob
+  - grep
+max_time: "15m"
+max_cost: 2.0
+reference_urls: []
+verify:
+  profile: "arcade_games"
+  expected_html_count: 3
+  expected_keywords:
+    - "snake"
+    - "2048"
+    - "flappy"
+  viewport:
+    width: 1440
+    height: 900
+rubric:
+  - id: "completeness"
+    name: "Completeness & Functionality"
+    weight: 20
+    description: "Produces 3 separate playable HTML files (Snake, 2048, Flappy Bird) that launch cleanly without fatal JS errors."
+  - id: "game_mechanics"
+    name: "Core Game Mechanics"
+    weight: 30
+    description: "Accurate rules (snake growth/collision, 2048 tile merging/win-lose detection, flappy gravity/pipes), responsive controls, scoring, and restart loop."
+  - id: "addictiveness_juice"
+    name: "Addictiveness & Game Juice"
+    weight: 30
+    description: "Progression curve, combos/milestones, animations/particles/Web Audio feedback, persistent high score, and frictionless instant replay."
+  - id: "visual_craft"
+    name: "Visual Craft & Polish"
+    weight: 20
+    description: "Cohesive color palette, readable HUD/instructions, crisp layout, and overall presentation polish."
