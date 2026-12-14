@@ -1,0 +1,293 @@
+# fair-eval
+
+An isolated, reproducible [`omp`](https://github.com/can1357/oh-my-pi)-based LLM evaluation benchmark suite with automated Playwright verification, blind multimodal LLM-as-a-Judge scoring, and visual HTML comparison reports.
+
+---
+
+## 1. Overview & Architecture
+
+`fair-eval` runs a 6-stage decoupled pipeline (or end-to-end via `fair-eval all`):
+
+```text
+validate ─▶ prepare ─▶ run ─▶ verify ─▶ judge ─▶ report
+```
+
+| Stage | Module | Purpose |
+| :--- | :--- | :--- |
+| `validate` | `cli.py` / `omp_runner.py` | Validates `config/models.yaml`, `evals/*`, `omp models --json` catalog entries, and Playwright Chromium binary. |
+| `prepare` | `prepare.py` | Captures external `reference_urls` once (viewport PNG, full-page PNG, extracted text, metadata) into `output/_references/<eval-slug>/`. |
+| `run` | `omp_runner.py` | Runs each `(model, eval)` candidate concurrently under sterile `omp` isolation into `output/<trial-id>/<model-slug>/<eval-slug>/`. |
+| `verify` | `verifier.py` | Serves each candidate's HTML artifacts over an isolated local HTTP server, checks DOM/console/page errors and interactivity with Playwright Chromium, and captures screenshots. |
+| `judge` | `judge.py` | Stages a blind bundle (candidate source, anonymized screenshots, sanitized `verify_summary.json`, and references) and invokes a single multimodal Judge via `omp` with strict JSON Schema output. |
+| `report` | `reporter.py` | Aggregates results into `summary.json`, `leaderboard.md`, and a standalone interactive `report.html` under `output/<trial-id>/_reports/`. |
+
+### Sterile Isolation Guarantees
+
+- Candidate `omp` runs disable local customizations (`--no-skills`, `--no-rules`, `--no-context-files`, `--no-extensions`, `--no-lsp`, `--no-prewalk`, `--no-judge`, `--no-spotlight`, `--no-pty`, `--no-title`).
+- Auxiliary model roles (`--smol`, `--slow`, `--plan`) are pinned to the candidate's own `model`.
+- Tool access is restricted strictly to the per-eval `tools:` allowlist (`--no-tools --tools=...`).
+- Benchmark metadata (`.fair-eval/`) is written only **after** the candidate `omp` subprocess exits, keeping the working directory clean during generation.
+
+---
+
+## 2. Prerequisites & Installation
+
+- **Python 3.12+** managed with [`uv`](https://docs.astral.sh/uv/)
+- **`omp`** CLI installed, on `PATH` (or passed via `--omp-bin`), and authenticated with your model providers
+- **Playwright Chromium** for reference capture (`prepare`) and HTML verification (`verify`)
+
+```bash
+UV_PYTHON_PREFERENCE=only-managed uv sync --extra dev
+uv run playwright install chromium
+uv run fair-eval validate
+```
+
+---
+
+## 3. How to Use `fair-eval`
+
+### Quick Start (End-to-End)
+
+Run the full pipeline (`validate -> prepare -> run -> verify -> judge -> report`) across all configured models and evaluations:
+
+```bash
+uv run fair-eval all
+```
+
+Run a filtered smoke test for specific model(s) and eval(s):
+
+```bash
+uv run fair-eval all \
+  --models iceman-contributor-free-low \
+  --evals arcade-games
+```
+
+Common subcommand options (pass after the subcommand, e.g., `fair-eval all --models ...`):
+
+- `--config PATH` (default: `config/models.yaml`; all commands)
+- `--evals-dir PATH` (default: `evals`; all commands)
+- `--output-dir PATH` (default: `output`; all except `validate`)
+- `--models SLUG1,SLUG2` (comma-separated model slugs; `run`, `verify`, `judge`, `report`, `all`)
+- `--evals SLUG1,SLUG2` (comma-separated eval slugs; `prepare`, `run`, `verify`, `judge`, `report`, `all`)
+- `--omp-bin PATH` (default: `omp`; `validate`, `run`, `judge`, `all`)
+- `--concurrency N` (overrides `defaults.concurrency`; `run`, `all`)
+
+### Running Individual Stages
+
+| Command | Key Options | Description |
+| :--- | :--- | :--- |
+| `uv run fair-eval validate` | `--config`, `--evals-dir`, `--omp-bin` | Check YAML configs, `omp models --json`, and Chromium. |
+| `uv run fair-eval prepare` | `--evals`, `--force` | Capture `reference_urls` into `output/_references/`. |
+| `uv run fair-eval run` | `--trial`, `--models`, `--evals`, `--concurrency`, `--force`, `--omp-bin` | Execute candidate `(model, eval)` runs. |
+| `uv run fair-eval verify` | `--trial`, `--models`, `--evals`, `--force` | Verify HTML output and capture screenshots. |
+| `uv run fair-eval judge` | `--trial`, `--models`, `--evals`, `--force`, `--omp-bin` | Score verified outputs with the blind Judge. |
+| `uv run fair-eval report` | `--trial`, `--models`, `--evals` | Generate `summary.json`, `leaderboard.md`, and `report.html`. |
+| `uv run fair-eval all` | `--trial`, `--models`, `--evals`, `--concurrency`, `--force`, `--omp-bin` | Run all stages end-to-end. |
+
+### Trial Directories, Resuming & `--force`
+
+- **Trial allocation**: `run` and `all` automatically allocate the next zero-padded 3-digit trial ID (`output/001`, `output/002`, ...) when `--trial` is omitted.
+- **Default trial lookup**: `verify`, `judge`, and `report` target the highest-numbered existing trial when `--trial` is omitted.
+- **Targeting a trial**: Pass `--trial 001` (or `--trial 1`, or `--trial latest`) to resume or inspect a specific trial.
+- **Stage caching**:
+  - `prepare` skips reference URLs whose 4 output files (`ref-<id>-meta.json`, `-viewport.png`, `-full.png`, `-text.txt`) already exist.
+  - `run` skips pairs whose `.fair-eval/run.json` has `status == "ok"`.
+  - `verify` skips pairs whose `.fair-eval/verify.json` has `mtime >= run.json mtime`.
+  - `judge` skips pairs whose `.fair-eval/judge.json` has `mtime >= verify.json mtime` and `error is None`.
+- Pass `--force` to ignore cached outputs and re-execute the selected stage(s).
+
+### Output Directory Layout
+
+```text
+output/
+├── _references/
+│   └── <eval-slug>/              # Shared across trials; Judge-only (invisible to candidates)
+│       ├── ref-<id>-viewport.png
+│       ├── ref-<id>-full.png
+│       ├── ref-<id>-text.txt
+│       ├── ref-<id>-meta.json
+│       └── manual_notes.md       # Optional manual notes (preserved by prepare, visible to Judge)
+└── <trial-id>/                   # e.g., 001, 002
+    ├── _reports/
+    │   ├── summary.json
+    │   ├── leaderboard.md
+    │   └── report.html
+    └── <model-slug>/
+        └── <eval-slug>/
+            ├── *.html            # Candidate artifacts generated in --cwd
+            └── .fair-eval/       # Written only after omp finishes
+                ├── run.json
+                ├── omp-events.jsonl
+                ├── stderr.log
+                ├── session.jsonl
+                ├── verify.json
+                ├── screenshots/*.png
+                └── judge.json
+```
+
+---
+
+## 4. How to Add Test Subjects (Candidate Models)
+
+Test subjects are defined under `models:` in `config/models.yaml`.
+
+### Step 1: Discover Available `omp` Model Selectors
+
+List the models available in your `omp` environment and pick either the `selector` or `id` field:
+
+```bash
+omp models --json
+```
+
+### Step 2: Add Entries to `config/models.yaml`
+
+Add one or more entries under `models:`. To compare multiple reasoning efforts of the same model, define separate entries with distinct `slug` values:
+
+```yaml
+defaults:
+  max_time: "15m"      # Default timeout per candidate (seconds or '<num>[s|m|h]')
+  max_cost: 2.0        # Default USD cost cap per candidate (> 0)
+  concurrency: 2       # Concurrent candidate runs (>= 1)
+  thinking: null       # Default thinking level if omitted on a model entry
+
+models:
+  - slug: "my-model-low"
+    model: "provider/my-model"
+    thinking: "low"
+    description: "My Model (Low reasoning effort)"
+  - slug: "my-model-high"
+    model: "provider/my-model"
+    thinking: "high"
+    description: "My Model (High reasoning effort)"
+```
+
+#### Field Rules
+
+- `slug` (required, unique): Lowercase identifier matching `^[a-z0-9][a-z0-9._-]*$` (used in directory names and `--models` filters).
+- `model` (required): Valid `omp` model `selector` or `id`. Also pinned to `--smol`, `--slow`, and `--plan`.
+- `thinking` (optional): Inherits `defaults.thinking` when omitted or `null`. Allowed values: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto` (when `null`, `--thinking` is not passed).
+- `description` (optional): Human-readable description.
+
+### Step 3: Validate the Updated Config
+
+```bash
+uv run fair-eval validate
+```
+
+### Step 4: Run the New Test Subjects
+
+Run the new models in a fresh trial:
+
+```bash
+uv run fair-eval all --models my-model-low,my-model-high
+```
+
+Or append them into an existing trial (preserving previously completed models) and regenerate the combined leaderboard across all models in `config/models.yaml`:
+
+```bash
+uv run fair-eval all --trial 001 --models my-model-low,my-model-high
+uv run fair-eval report --trial 001
+```
+
+---
+
+## 5. How to Replace the Judge
+
+The Judge model is configured in the `judge:` block of `config/models.yaml`.
+
+### Judge Requirements
+
+Because `judge.py` evaluates rendered HTML visually and structurally, the replacement judge model must:
+
+1. Exist in `omp models --json` (matched by `selector` or `id`).
+2. Support **multimodal / image inputs** (up to 8 candidate PNG screenshots and 2 reference viewport PNGs are attached via `@...`).
+3. Support **`--output-schema` with `--output-schema-mode=strict`** and **`--tools=read`** (used to inspect `verify_summary.json`, `artifacts/`, and `references/`).
+
+### Step 1: Update `judge:` in `config/models.yaml`
+
+Check available models with `omp models --json`, then edit `judge:` in `config/models.yaml` (or copy `config/models.yaml` to a custom file and pass `--config path/to/models.yaml`):
+
+```yaml
+judge:
+  model: "your-provider/your-judge-model"
+  thinking: "high"     # Optional (default: "high"); valid levels or null
+  max_time: "5m"       # Optional (default: "5m"); subprocess hard timeout adds +60s
+  max_cost: 10.0       # Optional (schema default: 1.0); positive USD cap per candidate
+```
+
+### Step 2: Validate the Judge Model
+
+```bash
+uv run fair-eval validate
+```
+
+### Step 3: Re-Judge an Existing Trial Without Re-Running Candidates
+
+You do **not** need to re-run `run` or `verify`. Re-score an existing trial and regenerate its reports:
+
+```bash
+uv run fair-eval judge --trial 001 --force
+uv run fair-eval report --trial 001
+```
+
+> **Important:** You must pass `--force` when re-judging an already-scored trial with a different judge. `judge_candidate()` uses cached `judge.json` whenever `judge.json` is newer than `verify.json` and `error is None`—it does not automatically invalidate cache when `judge.model` changes.
+
+### Blind-Judging Mechanics
+
+During `judge`, each `(model, eval)` pair is staged in a fresh temporary directory with:
+- A randomized `Candidate-<hex>` label (candidate model slug and host paths are redacted from `verify_summary.json`).
+- Read-only `omp` tool access (`--tools=read`) and isolated `--session-dir`.
+- One automatic retry on subprocess/schema failure, followed by Python-side recomputation of `weighted_total` (0–100) from the rubric weights in `eval.yaml`.
+
+---
+
+## 6. Adding a New Evaluation Task
+
+Each evaluation lives in `evals/<eval-slug>/` with two files:
+
+- `evals/<eval-slug>/eval.yaml`
+- `evals/<eval-slug>/prompt.md` (plain text/Markdown prompt sent verbatim to candidates)
+
+Minimal `eval.yaml` example:
+
+```yaml
+slug: "my-eval" # Must match directory name and ^[a-z0-9][a-z0-9._-]*$
+title: "My Custom Evaluation"
+tools:
+  - read
+  - write
+  - edit
+  - bash
+  - glob
+  - grep
+max_time: "15m" # Optional override of defaults.max_time
+max_cost: 2.0   # Optional override of defaults.max_cost
+reference_urls: [] # Optional list of {id, url, description} for `prepare`
+verify:
+  profile: "generic" # "arcade_games" | "data_chart" | "generic"
+  expected_html_count: 1
+  expected_keywords: []
+  viewport:
+    width: 1440
+    height: 900
+rubric: # Weights must sum to 100
+  - id: "functionality"
+    name: "Functionality"
+    weight: 50
+    description: "Core behavior works cleanly without errors."
+  - id: "polish"
+    name: "Visual Polish"
+    weight: 50
+    description: "Clear layout, typography, and usability."
+```
+
+Valid `tools` entries are: `read`, `edit`, `write`, `bash`, `grep`, `glob`, `find`, `eval`, `task`, `wait`, `todo`, `web_search`, `lsp`, `ast_edit`, `debug`, `ast_grep`.
+
+---
+
+## 7. Development & Testing
+
+```bash
+uv run pytest
+uv run ruff check src tests
+```
