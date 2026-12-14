@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from fair_eval import verifier as verifier_mod
 from fair_eval.config import EvalConfig, ModelSpec, RubricItem, VerifyConfig
 from fair_eval.verifier import (
     discover_html_files,
@@ -167,6 +168,7 @@ def test_isolated_http_server_blocks_encoded_and_nested_fair_eval(tmp_path: Path
     try:
         for blocked_path in (
             "/%2efair-eval/run.json",
+            "/.FAIR-EVAL/run.json",
             "/sub/.fair-eval/secret.txt",
         ):
             with pytest.raises(urllib.error.HTTPError) as exc_info:
@@ -259,3 +261,68 @@ async def test_verify_candidate_missing_run_no_html_force_and_matrix(tmp_path: P
     assert matrix[0][1] == "generic-eval"
     assert matrix[0][2].passed is True
     assert matrix[0][3] is True
+
+
+async def test_verify_candidate_re_verifies_on_corrupt_verify_json(tmp_path: Path):
+    out_dir = tmp_path / "output"
+    ev = EvalConfig(
+        slug="generic-eval",
+        title="Generic",
+        tools=["read", "write"],
+        verify=VerifyConfig(profile="generic", expected_html_count=1),
+        rubric=[RubricItem(id="c", name="C", weight=100, description="Generic")],
+        prompt="generic",
+    )
+    pair_dir = out_dir / "corrupt-cache" / "generic-eval"
+    pair_dir.mkdir(parents=True)
+    _write_run_json(pair_dir, "corrupt-cache", "generic-eval")
+    (pair_dir / "index.html").write_text(
+        "<!doctype html><html><head><title>OK</title></head><body><h1>Hello</h1></body></html>",
+        encoding="utf-8",
+    )
+    verify_json = pair_dir / ".fair-eval" / "verify.json"
+    verify_json.write_text("{corrupt json", encoding="utf-8")
+
+    res, skipped = await verify_candidate("corrupt-cache", ev, out_dir)
+    assert skipped is False
+    assert res.passed is True
+    assert res.found_html_count == 1
+    assert json.loads(verify_json.read_text(encoding="utf-8"))["passed"] is True
+
+
+async def test_verify_candidate_handles_playwright_timeout_without_crashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(verifier_mod, "_GOTO_TIMEOUT_MS", 500)
+    out_dir = tmp_path / "output"
+    ev = EvalConfig(
+        slug="hang-eval",
+        title="Hang",
+        tools=["read", "write"],
+        verify=VerifyConfig(profile="generic", expected_html_count=2),
+        rubric=[RubricItem(id="c", name="C", weight=100, description="Generic")],
+        prompt="generic",
+    )
+    pair_dir = out_dir / "hang-model" / "hang-eval"
+    pair_dir.mkdir(parents=True)
+    _write_run_json(pair_dir, "hang-model", "hang-eval")
+    (pair_dir / "a-hang.html").write_text(
+        "<!doctype html><html><body><script>while (true) {}</script></body></html>",
+        encoding="utf-8",
+    )
+    (pair_dir / "b-ok.html").write_text(
+        "<!doctype html><html><head><title>Good</title></head><body><h1>Works</h1></body></html>",
+        encoding="utf-8",
+    )
+
+    res, skipped = await verify_candidate("hang-model", ev, out_dir)
+    assert skipped is False
+    assert res.passed is False
+    assert res.found_html_count == 2
+    assert len(res.pages) == 2
+    assert any("Playwright error:" in err for err in res.pages[0].page_errors)
+    assert res.pages[1].blank_screen is False
+    assert res.pages[1].page_errors == []
+    verify_json = pair_dir / ".fair-eval" / "verify.json"
+    assert verify_json.exists()
+    assert json.loads(verify_json.read_text(encoding="utf-8"))["passed"] is False

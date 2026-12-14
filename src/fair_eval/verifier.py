@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import threading
 import urllib.parse
 from datetime import UTC, datetime
@@ -12,10 +13,13 @@ from typing import Any
 from PIL import Image, ImageChops, ImageStat
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from fair_eval.config import EvalConfig, ModelSpec
 from fair_eval.io_utils import atomic_write_json, ensure_within_dir
+
+logger = logging.getLogger(__name__)
+_GOTO_TIMEOUT_MS = 20_000
 
 
 class PageVerifyResult(BaseModel):
@@ -53,7 +57,7 @@ def _is_blocked_path(raw_path: str) -> bool:
     """Return True if any decoded URL path segment targets '.fair-eval'."""
     parsed = urllib.parse.unquote(urllib.parse.urlsplit(raw_path).path)
     parts = [p for p in parsed.split("/") if p]
-    return ".fair-eval" in parts
+    return any(p.lower() == ".fair-eval" for p in parts)
 
 
 class _IsolatedStaticHandler(SimpleHTTPRequestHandler):
@@ -194,7 +198,11 @@ async def _run_data_chart_probe(
     shots: dict[str, str],
 ) -> bool:
     full_rel = f".fair-eval/screenshots/{stem}-full.png"
-    await page.screenshot(path=str(pair_dir / full_rel), full_page=True)
+    full_abs = pair_dir / full_rel
+    try:
+        await page.screenshot(path=str(full_abs), full_page=True)
+    except PlaywrightError:
+        await page.screenshot(path=str(full_abs))
     shots["full"] = full_rel
 
     before_text = await page.evaluate("() => document.body ? document.body.innerText : ''")
@@ -270,36 +278,47 @@ async def _verify_single_page(
             ),
         )
 
-        await page.goto(url, wait_until="domcontentloaded", timeout=20000)
-        await page.wait_for_timeout(800)
-
-        init_rel = f".fair-eval/screenshots/{stem}-initial.png"
-        init_abs = pair_dir / init_rel
-        await page.screenshot(path=str(init_abs))
-
-        title = await page.title()
-        metrics = await page.evaluate(
-            """() => ({
-                canvas_count: document.querySelectorAll('canvas').length,
-                svg_count: document.querySelectorAll('svg').length,
-                text_length: (document.body ? document.body.innerText.trim() : '').length,
-            })"""
-        )
-        blank = compute_blank_screen(
-            init_abs,
-            metrics["text_length"],
-            metrics["canvas_count"] + metrics["svg_count"],
-        )
-        shots: dict[str, str] = {"initial": init_rel}
+        title = ""
+        metrics: dict[str, Any] = {}
+        blank = True
+        shots: dict[str, str] = {}
         diff_ratio: float | None = None
         tooltip_detected: bool | None = None
 
-        if eval_cfg.verify.profile == "arcade_games":
-            diff_ratio = await _run_arcade_probe(
-                page, pair_dir, stem, init_abs, metrics["canvas_count"], shots
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=_GOTO_TIMEOUT_MS)
+            await page.wait_for_timeout(800)
+
+            init_rel = f".fair-eval/screenshots/{stem}-initial.png"
+            init_abs = pair_dir / init_rel
+            await page.screenshot(path=str(init_abs))
+            shots["initial"] = init_rel
+
+            title = await page.title()
+            metrics = await page.evaluate(
+                """() => ({
+                    canvas_count: document.querySelectorAll('canvas').length,
+                    svg_count: document.querySelectorAll('svg').length,
+                    text_length: (document.body ? document.body.innerText.trim() : '').length,
+                })"""
             )
-        elif eval_cfg.verify.profile == "data_chart":
-            tooltip_detected = await _run_data_chart_probe(page, pair_dir, stem, init_abs, shots)
+            blank = compute_blank_screen(
+                init_abs,
+                metrics["text_length"],
+                metrics["canvas_count"] + metrics["svg_count"],
+            )
+
+            if eval_cfg.verify.profile == "arcade_games":
+                diff_ratio = await _run_arcade_probe(
+                    page, pair_dir, stem, init_abs, metrics["canvas_count"], shots
+                )
+            elif eval_cfg.verify.profile == "data_chart":
+                tooltip_detected = await _run_data_chart_probe(
+                    page, pair_dir, stem, init_abs, shots
+                )
+        except PlaywrightError as exc:
+            logger.warning("Playwright error verifying %s: %s", rel, exc)
+            page_errors.append(f"Playwright error: {exc}")
 
         return PageVerifyResult(
             path=rel,
@@ -349,8 +368,11 @@ async def verify_candidate(
         and verify_json_path.exists()
         and verify_json_path.stat().st_mtime >= run_json_path.stat().st_mtime
     ):
-        existing = VerifyResult.model_validate_json(verify_json_path.read_text(encoding="utf-8"))
-        return existing, True
+        try:
+            existing = VerifyResult.model_validate_json(verify_json_path.read_text(encoding="utf-8"))
+            return existing, True
+        except (OSError, UnicodeDecodeError, ValidationError) as exc:
+            logger.warning("Ignoring corrupt cached %s: %s", verify_json_path, exc)
 
     html_files = discover_html_files(pair_dir)
     keyword_matches = match_keywords(html_files, pair_dir, eval_cfg.verify.expected_keywords)
