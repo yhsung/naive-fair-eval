@@ -150,3 +150,61 @@ async def test_prepare_all_records_warning_on_404_and_skips_empty_refs(tmp_path:
     finally:
         server.shutdown()
         server.server_close()
+
+
+async def test_prepare_isolates_pages_when_subsequent_url_fails(tmp_path: Path):
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    (site_dir / "first.html").write_text(
+        "<html><head><title>First Reference Title</title></head>"
+        "<body><h1>First Reference Body</h1></body></html>",
+        encoding="utf-8",
+    )
+
+    handler = partial(_QuietHandler, directory=str(site_dir))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        out_dir = tmp_path / "output"
+        ev = EvalConfig(
+            slug="isolated-pages",
+            title="Isolated Pages",
+            tools=["read", "write"],
+            reference_urls=[
+                ReferenceUrlSpec(
+                    id="first-ok",
+                    url=f"http://127.0.0.1:{port}/first.html",
+                    description="First",
+                ),
+                ReferenceUrlSpec(
+                    id="second-down",
+                    url="http://127.0.0.1:99999/unreachable.html",
+                    description="Unreachable",
+                ),
+            ],
+            rubric=[RubricItem(id="acc", name="Acc", weight=100, description="Accuracy")],
+            prompt="draw chart",
+        )
+        metas = await prepare_eval_references(ev, out_dir)
+        assert len(metas) == 2
+
+        first_meta, second_meta = metas
+        assert first_meta.http_status == 200
+        assert first_meta.title == "First Reference Title"
+        assert first_meta.warning is None
+
+        assert second_meta.http_status is None
+        assert second_meta.warning is not None
+        assert "Navigation warning:" in second_meta.warning
+        assert second_meta.title != "First Reference Title"
+
+        ref_dir = out_dir / "_references" / "isolated-pages"
+        second_text = (ref_dir / second_meta.text_file).read_text(encoding="utf-8")
+        assert "First Reference Body" not in second_text
+        assert (ref_dir / second_meta.viewport_png).exists()
+    finally:
+        server.shutdown()
+        server.server_close()

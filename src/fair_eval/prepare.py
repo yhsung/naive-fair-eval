@@ -4,8 +4,8 @@ import contextlib
 from datetime import UTC, datetime
 from pathlib import Path
 
+from playwright.async_api import BrowserContext, async_playwright
 from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import Page, async_playwright
 from pydantic import BaseModel
 
 from fair_eval.config import EvalConfig, ReferenceUrlSpec
@@ -83,52 +83,56 @@ def _load_cached_meta(ref_dir: Path, ref_id: str) -> ReferenceCaptureMeta | None
 
 
 async def _capture_single_reference(
-    page: Page,
+    context: BrowserContext,
     ref: ReferenceUrlSpec,
     ref_dir: Path,
 ) -> ReferenceCaptureMeta:
     meta_name, vp_name, full_name, txt_name = _ref_filenames(ref.id)
     meta_path = ref_dir / meta_name
 
-    status: int | None = None
-    warning_extra: str | None = None
+    page = await context.new_page()
     try:
-        response = await page.goto(ref.url, wait_until="domcontentloaded", timeout=30000)
-        status = response.status if response else None
-        with contextlib.suppress(PlaywrightError):
-            await page.wait_for_load_state("networkidle", timeout=15000)
-        await page.wait_for_timeout(2000)
-    except PlaywrightError as exc:
-        warning_extra = f"Navigation warning: {exc}"
+        status: int | None = None
+        warning_extra: str | None = None
+        try:
+            response = await page.goto(ref.url, wait_until="domcontentloaded", timeout=30000)
+            status = response.status if response else None
+            with contextlib.suppress(PlaywrightError):
+                await page.wait_for_load_state("networkidle", timeout=15000)
+            await page.wait_for_timeout(2000)
+        except PlaywrightError as exc:
+            warning_extra = f"Navigation warning: {exc}"
 
-    await page.screenshot(path=str(ref_dir / vp_name))
-    try:
-        await page.screenshot(path=str(ref_dir / full_name), full_page=True)
-    except PlaywrightError:
-        await page.screenshot(path=str(ref_dir / full_name))
+        await page.screenshot(path=str(ref_dir / vp_name))
+        try:
+            await page.screenshot(path=str(ref_dir / full_name), full_page=True)
+        except PlaywrightError:
+            await page.screenshot(path=str(ref_dir / full_name))
 
-    title = await page.title()
-    body_text = await page.evaluate(_EXTRACT_TEXT_JS)
-    atomic_write_text(ref_dir / txt_name, body_text or "")
+        title = await page.title()
+        body_text = await page.evaluate(_EXTRACT_TEXT_JS)
+        atomic_write_text(ref_dir / txt_name, body_text or "")
 
-    warning = detect_page_warning(status, title, body_text or "")
-    if warning_extra:
-        warning = f"{warning_extra}; {warning}" if warning else warning_extra
+        warning = detect_page_warning(status, title, body_text or "")
+        if warning_extra:
+            warning = f"{warning_extra}; {warning}" if warning else warning_extra
 
-    meta = ReferenceCaptureMeta(
-        id=ref.id,
-        url=ref.url,
-        description=ref.description,
-        captured_at=datetime.now(UTC).astimezone().isoformat(),
-        http_status=status,
-        title=title,
-        warning=warning,
-        viewport_png=vp_name,
-        full_png=full_name,
-        text_file=txt_name,
-    )
-    atomic_write_json(meta_path, meta.model_dump())
-    return meta
+        meta = ReferenceCaptureMeta(
+            id=ref.id,
+            url=ref.url,
+            description=ref.description,
+            captured_at=datetime.now(UTC).astimezone().isoformat(),
+            http_status=status,
+            title=title,
+            warning=warning,
+            viewport_png=vp_name,
+            full_png=full_name,
+            text_file=txt_name,
+        )
+        atomic_write_json(meta_path, meta.model_dump())
+        return meta
+    finally:
+        await page.close()
 
 
 async def prepare_eval_references(
@@ -163,12 +167,14 @@ async def prepare_eval_references(
                     "height": eval_cfg.verify.viewport.height,
                 }
             )
-            page = await context.new_page()
-            for ref in eval_cfg.reference_urls:
-                if ref.id in cached_by_id:
-                    results.append(cached_by_id[ref.id])
-                    continue
-                results.append(await _capture_single_reference(page, ref, ref_dir))
+            try:
+                for ref in eval_cfg.reference_urls:
+                    if ref.id in cached_by_id:
+                        results.append(cached_by_id[ref.id])
+                        continue
+                    results.append(await _capture_single_reference(context, ref, ref_dir))
+            finally:
+                await context.close()
         finally:
             await browser.close()
     return results
