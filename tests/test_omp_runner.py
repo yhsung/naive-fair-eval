@@ -631,3 +631,73 @@ async def test_run_candidate_fail_closed_on_sandbox_unavailable(
             tmp_path / "output",
             sandbox_cfg=SandboxConfig(mode="auto"),
         )
+
+
+async def test_run_candidate_session_copy_ignores_symlinks_dangling_and_dirs(tmp_path: Path):
+    out_dir = tmp_path / "output"
+    fake_omp = tmp_path / "omp"
+    fake_omp.write_text(
+        """#!/usr/bin/env python3
+import json, os, pathlib, sys
+cwd = pathlib.Path(next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--cwd=")))
+sess = pathlib.Path(next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--session-dir=")))
+sess.mkdir(parents=True, exist_ok=True)
+(sess / "000-dir.jsonl").mkdir()
+os.symlink("/nonexistent/target", sess / "001-dangling.jsonl")
+os.symlink("/etc/passwd", sess / "002-escape.jsonl")
+(sess / "zz-real.jsonl").write_text('{"real": true}\\n', encoding="utf-8")
+(cwd / "index.html").write_text("<h1>OK</h1>", encoding="utf-8")
+print(json.dumps({"type": "result", "usage": {"input_tokens": 10, "output_tokens": 5}, "cost_usd": 0.01}))
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IEXEC)
+
+    res, skipped = await run_candidate(
+        _make_model(slug="m-sess-sym", model="prov/sess"),
+        _make_eval(),
+        DefaultsConfig(),
+        out_dir,
+        omp_bin=str(fake_omp),
+    )
+    assert not skipped
+    assert res.status == "ok"
+    session_copy = out_dir / "m-sess-sym" / "demo-eval" / ".fair-eval" / "session.jsonl"
+    assert session_copy.is_file()
+    assert not session_copy.is_symlink()
+    assert session_copy.read_text(encoding="utf-8") == '{"real": true}\n'
+
+    # Also verify when ONLY symlinks/dirs exist in sess, run_candidate completes cleanly
+    # and no session.jsonl is created.
+    fake_omp_only_unsafe = tmp_path / "omp-only-unsafe"
+    fake_omp_only_unsafe.write_text(
+        """#!/usr/bin/env python3
+import json, os, pathlib, sys
+cwd = pathlib.Path(next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--cwd=")))
+sess = pathlib.Path(next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--session-dir=")))
+sess.mkdir(parents=True, exist_ok=True)
+(sess / "000-dir.jsonl").mkdir()
+os.symlink("/nonexistent/target", sess / "001-dangling.jsonl")
+os.symlink("/etc/passwd", sess / "002-escape.jsonl")
+(cwd / "index.html").write_text("<h1>OK</h1>", encoding="utf-8")
+print(json.dumps({"type": "result", "usage": {"input_tokens": 10, "output_tokens": 5}, "cost_usd": 0.01}))
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_omp_only_unsafe.chmod(fake_omp_only_unsafe.stat().st_mode | stat.S_IEXEC)
+
+    res2, skipped2 = await run_candidate(
+        _make_model(slug="m-sess-only-bad", model="prov/sess2"),
+        _make_eval(),
+        DefaultsConfig(),
+        out_dir,
+        omp_bin=str(fake_omp_only_unsafe),
+    )
+    assert not skipped2
+    assert res2.status == "ok"
+    pair2_meta = out_dir / "m-sess-only-bad" / "demo-eval" / ".fair-eval"
+    assert (pair2_meta / "run.json").is_file()
+    assert not (pair2_meta / "session.jsonl").exists()
+

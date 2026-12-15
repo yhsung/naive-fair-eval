@@ -495,9 +495,15 @@ async def run_candidate(
         atomic_write_text(meta_dir / "omp-events.jsonl", stdout_text)
         atomic_write_text(meta_dir / "stderr.log", stderr_text)
 
-        session_files = sorted(ws.session_dir.rglob("*.jsonl"))
-        if session_files:
-            shutil.copy2(session_files[0], meta_dir / "session.jsonl")
+        for session_file in sorted(ws.session_dir.rglob("*.jsonl")):
+            if session_file.is_symlink() or not session_file.is_file():
+                continue
+            try:
+                safe_session = ensure_within_dir(session_file, ws.session_dir)
+            except (ValueError, OSError):
+                continue
+            shutil.copy2(safe_session, meta_dir / "session.jsonl")
+            break
 
     usage, cost_usd = parse_omp_events(stdout_text)
     files_created = [rel.as_posix() for _, rel in iter_safe_pair_files(pair_dir)]
