@@ -87,6 +87,7 @@ def test_validate_extra_paths_blocks_dangerous_overlaps(tmp_path: Path):
     for forbidden in (
         "/",
         str(home),
+        str(home.parent),
         "/Volumes",
         str(out_dir),
         str(out_dir / "001"),
@@ -104,6 +105,31 @@ def test_validate_extra_paths_blocks_dangerous_overlaps(tmp_path: Path):
                 deny_paths=(out_dir, evals_dir, repo_root),
                 sandbox_parent=sb_parent,
             )
+
+    # Ancestors of $HOME must be rejected even when neither deny_paths nor sandbox_parent
+    # intersects them (e.g. repo resides on /Volumes/...).
+    isolated_home = tmp_path / "users" / "alice"
+    isolated_home.mkdir(parents=True)
+    isolated_aws = isolated_home / ".aws"
+    isolated_aws.mkdir()
+    external_repo = Path("/Volumes/ExternalDisk/repo")
+    for candidate_home, ancestor in (
+        (isolated_home, str(isolated_home.parent)),
+        (Path("/Users/alice"), "/Users"),
+    ):
+        with pytest.raises(ValueError):
+            validate_extra_paths(
+                [ancestor],
+                home_real=candidate_home,
+                deny_paths=(external_repo,),
+                sandbox_parent=sb_parent,
+            )
+    assert validate_extra_paths(
+        [str(isolated_aws), "/Volumes/ExternalDisk/data"],
+        home_real=isolated_home,
+        deny_paths=(external_repo,),
+        sandbox_parent=sb_parent,
+    ) == (isolated_aws.resolve(), Path("/Volumes/ExternalDisk/data").resolve())
 
 
 def test_build_seatbelt_profile_and_sanitize_env(tmp_path: Path):

@@ -151,7 +151,7 @@ def validate_extra_paths(
         sandbox_parent if sandbox_parent is not None else default_sandbox_parent()
     ).resolve()
     volumes = Path("/Volumes")
-    forbidden_roots = {Path("/"), home, volumes, volumes.resolve()}
+    protected_roots = (Path("/"), home, volumes, volumes.resolve())
 
     resolved_deny: list[Path] = []
     for d in deny_paths:
@@ -164,7 +164,7 @@ def validate_extra_paths(
         if not expanded or not os.path.isabs(expanded):
             raise ValueError(f"Sandbox extra path must be absolute (or start with '~'): {raw!r}")
         resolved = Path(expanded).resolve()
-        if resolved in forbidden_roots:
+        if any(_is_within_or_equal(root, resolved) for root in protected_roots):
             raise ValueError(f"Sandbox extra path is too broad and forbidden: {raw!r}")
         if _paths_overlap(resolved, sb_parent):
             raise ValueError(
