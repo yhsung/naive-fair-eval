@@ -453,6 +453,13 @@ def aggregate_judge_results(
     score_spread = round(max(totals) - min(totals), 2) if count > 1 else 0.0
 
     score_maps = [{s.criterion_id: s for s in r.scores} for r in results]
+    expected_ids = [item.id for item in rubric]
+    for r, score_map in zip(results, score_maps, strict=True):
+        missing = [cid for cid in expected_ids if cid not in score_map]
+        if missing:
+            raise ValueError(
+                f"Judge {r.judge_slug!r} is missing rubric criteria: {missing}"
+            )
     agg_scores: list[AggregatedCriterionScore] = []
     for item in rubric:
         c_vals = [m[item.id].score for m in score_maps]
@@ -498,7 +505,10 @@ def aggregate_judge_results(
 
 
 def _load_cached_single_judge(
-    path: Path, verify_mtime: float, judge_cfg: JudgeConfig
+    path: Path,
+    verify_mtime: float,
+    judge_cfg: JudgeConfig,
+    expected_criteria: set[str],
 ) -> SingleJudgeResult | None:
     if not path.exists() or path.stat().st_mtime < verify_mtime:
         return None
@@ -512,6 +522,7 @@ def _load_cached_single_judge(
         or cached.weighted_total is None
         or cached.judge_model != judge_cfg.model
         or cached.judge_thinking != judge_cfg.thinking
+        or {s.criterion_id for s in cached.scores} != expected_criteria
     ):
         return None
     return cached
@@ -543,6 +554,9 @@ def _load_legacy_v1_judge_if_matching(
         return None
     try:
         slug = judge_cfg.slug or "judge"
+        scores = [CriterionScore.model_validate(s) for s in raw.get("scores", [])]
+        if {s.criterion_id for s in scores} != {item.id for item in rubric}:
+            return None
         single = SingleJudgeResult(
             judge_slug=slug,
             judge_model=str(raw["judge_model"]),
@@ -550,7 +564,7 @@ def _load_legacy_v1_judge_if_matching(
             candidate_id=str(raw.get("candidate_id", "Candidate-v1")),
             judged_at=str(raw.get("judged_at", _now_iso())),
             judge_cost_usd=raw.get("judge_cost_usd"),
-            scores=[CriterionScore.model_validate(s) for s in raw.get("scores", [])],
+            scores=scores,
             weighted_total=float(raw["weighted_total"]),
             strengths=[str(x) for x in raw.get("strengths", [])],
             weaknesses=[str(x) for x in raw.get("weaknesses", [])],
@@ -566,6 +580,68 @@ def _load_legacy_v1_judge_if_matching(
         )
     except (KeyError, TypeError, ValidationError, ValueError):
         return None
+
+
+def _load_cached_skipped_judge(
+    judge_json_path: Path,
+    verify_mtime: float,
+    judge_cfgs: Sequence[JudgeConfig],
+    judges_dir: Path,
+) -> JudgeResult | None:
+    if not judge_json_path.exists() or judge_json_path.stat().st_mtime < verify_mtime:
+        return None
+    try:
+        raw = json.loads(judge_json_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        logger.warning("Ignoring corrupt cached %s: %s", judge_json_path, exc)
+        return None
+    if not isinstance(raw, dict):
+        return None
+
+    if (
+        len(judge_cfgs) == 1
+        and not (judges_dir / f"{judge_cfgs[0].slug}.json").exists()
+        and raw.get("schema_version", 1) == 1
+        and "judge_model" in raw
+    ):
+        if raw.get("skipped") is not True or raw.get("error") is not None:
+            return None
+        try:
+            raw_total = raw.get("weighted_total")
+            weighted_total = float(raw_total) if raw_total is not None else None
+            return JudgeResult(
+                judged_at=str(raw.get("judged_at", _now_iso())),
+                judge_count=1,
+                judges=[],
+                judge_cost_usd=raw.get("judge_cost_usd"),
+                skipped=True,
+                skip_reason=raw.get("skip_reason"),
+                scores=[],
+                weighted_total=weighted_total,
+                score_std=0.0 if weighted_total is not None else None,
+                score_spread=0.0 if weighted_total is not None else None,
+                strengths=[str(x) for x in raw.get("strengths", [])],
+                weaknesses=[str(x) for x in raw.get("weaknesses", [])],
+                overall_comment=str(raw.get("overall_comment", "")),
+                error=None,
+                sandbox_backend=raw.get("sandbox_backend"),
+            )
+        except (TypeError, ValidationError, ValueError):
+            return None
+
+    if raw.get("schema_version") == 2:
+        try:
+            existing = JudgeResult.model_validate(raw)
+        except ValidationError as exc:
+            logger.warning("Ignoring corrupt cached %s: %s", judge_json_path, exc)
+            return None
+        if (
+            existing.skipped is True
+            and existing.error is None
+            and existing.judge_count == len(judge_cfgs)
+        ):
+            return existing
+    return None
 
 
 def _judge_result_matches_configs(
@@ -790,18 +866,14 @@ async def judge_candidate(
         )
 
     verify_mtime = verify_json_path.stat().st_mtime
-    if not force and len(judge_cfgs) == 1:
-        only_cfg = judge_cfgs[0]
-        only_single_path = judges_dir / f"{only_cfg.slug}.json"
-        if not only_single_path.exists():
-            legacy_v1 = _load_legacy_v1_judge_if_matching(
-                judge_json_path, verify_mtime, only_cfg, eval_cfg.rubric
-            )
-            if legacy_v1 is not None:
-                return legacy_v1, True
-
     verify_res = VerifyResult.model_validate_json(verify_json_path.read_text(encoding="utf-8"))
     if verify_res.skipped or verify_res.found_html_count == 0:
+        if not force:
+            cached_skipped = _load_cached_skipped_judge(
+                judge_json_path, verify_mtime, judge_cfgs, judges_dir
+            )
+            if cached_skipped is not None:
+                return cached_skipped, True
         skipped_res = JudgeResult(
             judged_at=_now_iso(),
             judge_count=len(judge_cfgs),
@@ -818,13 +890,28 @@ async def judge_candidate(
         atomic_write_json(judge_json_path, skipped_res.model_dump())
         return skipped_res, False
 
+    if not force and len(judge_cfgs) == 1:
+        only_cfg = judge_cfgs[0]
+        only_single_path = judges_dir / f"{only_cfg.slug}.json"
+        if not only_single_path.exists():
+            legacy_v1 = _load_legacy_v1_judge_if_matching(
+                judge_json_path, verify_mtime, only_cfg, eval_cfg.rubric
+            )
+            if legacy_v1 is not None:
+                return legacy_v1, True
+
+    expected_criteria = {item.id for item in eval_cfg.rubric}
     results_by_slug: dict[str, SingleJudgeResult] = {}
     missing_cfgs: list[JudgeConfig] = []
     for j_cfg in judge_cfgs:
         slug = j_cfg.slug or "judge"
         single_path = judges_dir / f"{slug}.json"
         cached_single = (
-            None if force else _load_cached_single_judge(single_path, verify_mtime, j_cfg)
+            None
+            if force
+            else _load_cached_single_judge(
+                single_path, verify_mtime, j_cfg, expected_criteria
+            )
         )
         if cached_single is not None:
             results_by_slug[slug] = cached_single
@@ -887,6 +974,7 @@ async def judge_candidate(
                 existing_agg.error is None
                 and not existing_agg.skipped
                 and _judge_result_matches_configs(existing_agg, judge_cfgs)
+                and existing_agg.judges == ordered_results
             ):
                 return existing_agg, True
         except (OSError, UnicodeDecodeError, ValidationError) as exc:
