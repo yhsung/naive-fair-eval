@@ -18,7 +18,7 @@ validate ─▶ prepare ─▶ run ─▶ verify ─▶ judge ─▶ report
 | `prepare` | `prepare.py` | Captures external `reference_urls` once (viewport PNG, full-page PNG, extracted text, metadata) into `output/_references/<eval-slug>/`. |
 | `run` | `omp_runner.py` | Runs each `(model, eval)` candidate concurrently under sterile `omp` isolation into `output/<trial-id>/<model-slug>/<eval-slug>/`. |
 | `verify` | `verifier.py` | Serves each candidate's HTML artifacts over an isolated local HTTP server, checks DOM/console/page errors and interactivity with Playwright Chromium, and captures screenshots. |
-| `judge` | `judge.py` | Stages a blind bundle (candidate source, anonymized screenshots, sanitized `verify_summary.json`, and references) and invokes a single multimodal Judge via `omp` with strict JSON Schema output. |
+| `judge` | `judge.py` | Stages a blind bundle (candidate source, anonymized screenshots, sanitized `verify_summary.json`, and references) and invokes 1..N multimodal Judges via `omp` with strict JSON Schema output, caching per-judge results and aggregating mean & disagreement (`±SD`). |
 | `report` | `reporter.py` | Aggregates results into `summary.json`, `leaderboard.md`, and a standalone interactive `report.html` under `output/<trial-id>/_reports/`. |
 
 ### Sterile Isolation Guarantees
@@ -71,7 +71,7 @@ Common subcommand options (pass after the subcommand, e.g., `fair-eval all --mod
 - `--models SLUG1,SLUG2` (comma-separated model slugs; `run`, `verify`, `judge`, `report`, `all`)
 - `--evals SLUG1,SLUG2` (comma-separated eval slugs; `prepare`, `run`, `verify`, `judge`, `report`, `all`)
 - `--omp-bin PATH` (default: `omp`; `validate`, `run`, `judge`, `all`)
-- `--concurrency N` (overrides `defaults.concurrency`; `run`, `all`)
+- `--concurrency N` (overrides `defaults.concurrency` / `defaults.judge_concurrency`; `run`, `judge`, `all`)
 - `--no-sandbox` (disables OS-level Seatbelt sandbox; `validate`, `run`, `judge`, `all`)
 
 ### Running Individual Stages
@@ -82,7 +82,7 @@ Common subcommand options (pass after the subcommand, e.g., `fair-eval all --mod
 | `uv run fair-eval prepare` | `--evals`, `--force` | Capture `reference_urls` into `output/_references/`. |
 | `uv run fair-eval run` | `--trial`, `--models`, `--evals`, `--concurrency`, `--force`, `--omp-bin`, `--no-sandbox` | Execute candidate `(model, eval)` runs. |
 | `uv run fair-eval verify` | `--trial`, `--models`, `--evals`, `--force` | Verify HTML output and capture screenshots. |
-| `uv run fair-eval judge` | `--trial`, `--models`, `--evals`, `--force`, `--omp-bin`, `--no-sandbox` | Score verified outputs with the blind Judge. |
+| `uv run fair-eval judge` | `--trial`, `--models`, `--evals`, `--concurrency`, `--force`, `--omp-bin`, `--no-sandbox` | Score verified outputs with the blind Judge panel. |
 | `uv run fair-eval report` | `--trial`, `--models`, `--evals` | Generate `summary.json`, `leaderboard.md`, and `report.html`. |
 | `uv run fair-eval all` | `--trial`, `--models`, `--evals`, `--concurrency`, `--force`, `--omp-bin`, `--no-sandbox` | Run all stages end-to-end. |
 
@@ -95,7 +95,7 @@ Common subcommand options (pass after the subcommand, e.g., `fair-eval all --mod
   - `prepare` skips reference URLs whose 4 output files (`ref-<id>-meta.json`, `-viewport.png`, `-full.png`, `-text.txt`) already exist.
   - `run` skips pairs whose `.fair-eval/run.json` has `status == "ok"`.
   - `verify` skips pairs whose `.fair-eval/verify.json` has `mtime >= run.json mtime`.
-  - `judge` skips pairs whose `.fair-eval/judge.json` has `mtime >= verify.json mtime` and `error is None`.
+  - `judge` caches each judge individually under `.fair-eval/judges/<judge-slug>.json` (validated by `mtime >= verify.json mtime`, `error is None`, and matching `(judge_model, judge_thinking)`). Partial failures or model/thinking changes automatically re-run only the affected judge(s); legacy single-judge `v1` `judge.json` caches remain compatible.
 - Pass `--force` to ignore cached outputs and re-execute the selected stage(s).
 
 ### Output Directory Layout
@@ -124,6 +124,8 @@ output/
                 ├── session.jsonl
                 ├── verify.json
                 ├── screenshots/*.png
+                ├── judges/
+                │   └── <judge-slug>.json
                 └── judge.json
 ```
 
@@ -204,53 +206,76 @@ sandbox:
 
 ---
 
-## 5. How to Replace the Judge
+## 5. How to Configure Multi-Model Judges
 
-The Judge model is configured in the `judge:` block of `config/models.yaml`.
+The Judge panel is configured in `config/models.yaml` using either a `judges:` list (1..N models) or the legacy single `judge:` block (mutually exclusive).
 
 ### Judge Requirements
 
-Because `judge.py` evaluates rendered HTML visually and structurally, the replacement judge model must:
+Because `judge.py` evaluates rendered HTML visually and structurally, every configured judge model must:
 
 1. Exist in `omp models --json` (matched by `selector` or `id`).
 2. Support **multimodal / image inputs** (up to 8 candidate PNG screenshots and 2 reference viewport PNGs are attached via `@...`).
 3. Support **`--output-schema` with `--output-schema-mode=strict`** and **`--tools=read`** (used to inspect `verify_summary.json`, `artifacts/`, and `references/`).
 
-### Step 1: Update `judge:` in `config/models.yaml`
+### Step 1: Configure `judges:` and `defaults.judge_concurrency` in `config/models.yaml`
 
-Check available models with `omp models --json`, then edit `judge:` in `config/models.yaml` (or copy `config/models.yaml` to a custom file and pass `--config path/to/models.yaml`):
+Check available models with `omp models --json`, then configure `judges:` (or copy `config/models.yaml` to a custom file and pass `--config path/to/models.yaml`):
 
 ```yaml
-judge:
-  model: "your-provider/your-judge-model"
-  thinking: "high"     # Optional (default: "high"); valid levels or null
-  max_time: "5m"       # Optional (default: "5m"); subprocess hard timeout adds +60s
-  max_cost: 10.0       # Optional (schema default: 1.0); positive USD cap per candidate
+defaults:
+  max_time: "15m"
+  max_cost: 2.0
+  concurrency: 2
+  judge_concurrency: 3   # Optional (defaults to defaults.concurrency); max concurrent judge runs
+
+judges:
+  - slug: "judge-alpha"  # Optional; derived from model/thinking if omitted (must be unique)
+    model: "provider-a/judge-model-alpha"
+    thinking: "high"     # Optional (default: "high"); valid levels or null
+    max_time: "5m"       # Optional (default: "5m"); subprocess hard timeout adds +60s
+    max_cost: 1.0        # Optional (default: 1.0); positive USD cap per candidate
+  - slug: "judge-beta"
+    model: "provider-b/judge-model-beta"
+    thinking: "medium"
+    max_time: "5m"
+    max_cost: 1.0
+  - slug: "judge-gamma"
+    model: "provider-c/judge-model-gamma"
+    thinking: "high"
+    max_time: "5m"
+    max_cost: 1.0
 ```
 
-### Step 2: Validate the Judge Model
+> **Legacy single-judge compatibility:** A single `judge:` mapping (`judge: { model: ..., thinking: ..., max_time: ..., max_cost: ... }`) remains fully supported and behaves as a 1-judge panel. Existing single-judge `v1` `.fair-eval/judge.json` caches remain compatible without re-running.
+
+### Step 2: Validate the Judge Panel
 
 ```bash
 uv run fair-eval validate
 ```
 
-### Step 3: Re-Judge an Existing Trial Without Re-Running Candidates
+### Step 3: Score, Resume, or Update Judges Without Re-Running Candidates
 
-You do **not** need to re-run `run` or `verify`. Re-score an existing trial and regenerate its reports:
+You do **not** need to re-run `run` or `verify` when updating the judge panel or recovering from a partial failure:
 
 ```bash
-uv run fair-eval judge --trial 001 --force
+uv run fair-eval judge --trial 001 --concurrency 3
 uv run fair-eval report --trial 001
 ```
 
-> **Important:** You must pass `--force` when re-judging an already-scored trial with a different judge. `judge_candidate()` uses cached `judge.json` whenever `judge.json` is newer than `verify.json` and `error is None`—it does not automatically invalidate cache when `judge.model` changes.
+Pass `--force` only when you intentionally want to re-run already-valid judges:
 
-### Blind-Judging Mechanics
+```bash
+uv run fair-eval judge --trial 001 --force
+```
 
-During `judge`, each `(model, eval)` pair is staged in a fresh temporary directory with:
-- A randomized `Candidate-<hex>` label (candidate model slug and host paths are redacted from `verify_summary.json`).
-- Read-only `omp` tool access (`--tools=read`) and isolated `--session-dir`.
-- One automatic retry on subprocess/schema failure, followed by Python-side recomputation of `weighted_total` (0–100) from the rubric weights in `eval.yaml`.
+### Panel Scoring, Caching & Blind-Judging Mechanics
+
+- **Mean + `±SD` aggregation**: Each judge scores the candidate independently; `judge.json` (`schema_version=2`) and `summary.json` (`schema_version=2`) record the panel mean (`weighted_total` / `avg_score`), population standard deviation (`score_std` / `avg_score_std`), and range (`score_spread`).
+- **Strict all-or-nothing completeness**: Every judge in the panel must succeed (`error is None` and `weighted_total is not None`) for a `(model, eval)` pair to receive an aggregated score; if any judge fails, `weighted_total` is `None` and the pair is reported as `ERR (k/N failed)` rather than silently averaging a subset.
+- **Automatic per-judge cache invalidation & selective resume**: Individual judge outputs live in `.fair-eval/judges/<judge-slug>.json`. Changing a judge's `(model, thinking)` invalidates only that judge's cache, and re-running `fair-eval judge` after a partial panel failure automatically resumes only the failed/missing judge(s) without `--force`.
+- **Blind staging**: Each `(model, eval)` pair is staged in a fresh temporary directory with a randomized `Candidate-<hex>` label (candidate model slug and host paths are redacted from `verify_summary.json`), read-only `omp` tool access (`--tools=read`), isolated `--session-dir`, one automatic retry on subprocess/schema failure, and Python-side recomputation of `weighted_total` (0–100) from `eval.yaml` rubric weights.
 
 ---
 

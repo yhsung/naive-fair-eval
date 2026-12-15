@@ -729,3 +729,148 @@ def test_build_deny_paths_normalizes_relative_and_cli_relative_paths(
         ],
     )
     assert run_res.exit_code == 0, run_res.output
+
+
+def test_multi_model_judge_e2e_pipeline(tmp_path: Path):
+    mock_omp = tmp_path / "omp"
+    mock_omp.write_text(
+        """#!/usr/bin/env python3
+import json, pathlib, sys
+
+if sys.argv[1:3] == ["models", "--json"]:
+    print(json.dumps({"models": [
+        {"selector": "mock/good", "id": "good", "thinking": ["high"]},
+        {"selector": "mock/judge-a", "id": "judge-a", "thinking": ["high"]},
+        {"selector": "mock/judge-b", "id": "judge-b", "thinking": ["medium"]},
+        {"selector": "mock/judge-c", "id": "judge-c", "thinking": ["high"]},
+    ]}))
+    sys.exit(0)
+
+if sys.argv[1:2] == ["--version"]:
+    print("omp/19.5.1")
+    sys.exit(0)
+
+args = sys.argv[1:]
+model = next(a.split("=", 1)[1] for a in args if a.startswith("--model="))
+cwd = pathlib.Path(next(a.split("=", 1)[1] for a in args if a.startswith("--cwd=")))
+sess = pathlib.Path(next(a.split("=", 1)[1] for a in args if a.startswith("--session-dir=")))
+sess.mkdir(parents=True, exist_ok=True)
+(sess / "s.jsonl").write_text("{}\\n", encoding="utf-8")
+
+score_by_judge = {"mock/judge-a": 7.0, "mock/judge-b": 8.0, "mock/judge-c": 9.0}
+if model in score_by_judge:
+    prompt = args[-1]
+    cid = "Candidate-" + prompt.split("Candidate-")[1].split()[0].strip(".,:")
+    val = score_by_judge[model]
+    out = {
+        "candidate_id": cid,
+        "scores": [
+            {"criterion_id": "acc", "score": val, "evidence": f"checked by {model}"},
+            {"criterion_id": "ux", "score": val, "evidence": f"checked by {model}"},
+        ],
+        "strengths": ["ok"],
+        "weaknesses": [],
+        "overall_comment": f"comment {model}",
+    }
+    print(json.dumps({"type": "yield", "data": out, "cost_usd": 0.01}))
+    sys.exit(0)
+
+if model == "mock/good":
+    (cwd / "chart.html").write_text(
+        "<html><head><title>Good</title></head><body><svg width='400' height='200'>"
+        "<circle cx='200' cy='100' r='40' fill='blue'/></svg></body></html>",
+        encoding="utf-8",
+    )
+    print(json.dumps({"type": "result", "usage": {"input_tokens": 100, "output_tokens": 50}, "cost_usd": 0.05}))
+    sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    mock_omp.chmod(mock_omp.stat().st_mode | stat.S_IEXEC)
+
+    cfg_path = tmp_path / "models.yaml"
+    cfg_path.write_text(
+        """
+defaults:
+  max_time: "2m"
+  max_cost: 1.0
+  concurrency: 2
+  judge_concurrency: 2
+judges:
+  - slug: "judge-a"
+    model: "mock/judge-a"
+    thinking: "high"
+  - slug: "judge-b"
+    model: "mock/judge-b"
+    thinking: "medium"
+  - slug: "judge-c"
+    model: "mock/judge-c"
+    thinking: "high"
+models:
+  - slug: "model-good"
+    model: "mock/good"
+    thinking: "high"
+""",
+        encoding="utf-8",
+    )
+    evals_dir = tmp_path / "evals"
+    _write_mini_chart_eval(evals_dir / "mini-chart")
+    out_dir = tmp_path / "output"
+    runner = CliRunner()
+
+    res = runner.invoke(
+        app,
+        [
+            "all",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--output-dir",
+            str(out_dir),
+            "--omp-bin",
+            str(mock_omp),
+            "--no-sandbox",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "80.0 (±8.2, 3/3)" in res.output
+
+    meta_dir = out_dir / "001" / "model-good" / "mini-chart" / ".fair-eval"
+    for slug in ("judge-a", "judge-b", "judge-c"):
+        assert (meta_dir / "judges" / f"{slug}.json").exists()
+
+    agg = json.loads((meta_dir / "judge.json").read_text(encoding="utf-8"))
+    assert agg["schema_version"] == 2
+    assert agg["judge_count"] == 3
+    assert agg["weighted_total"] == 80.0
+    assert agg["score_std"] == 8.16
+    assert agg["score_spread"] == 20.0
+
+    summary = json.loads((out_dir / "001" / "_reports" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["schema_version"] == 2
+    assert summary["leaderboard"][0]["avg_score"] == 80.0
+    assert summary["leaderboard"][0]["avg_score_std"] == 8.16
+
+    # Re-running `judge --concurrency 3` hits cache for all 3 judges
+    res_judge = runner.invoke(
+        app,
+        [
+            "judge",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--output-dir",
+            str(out_dir),
+            "--trial",
+            "001",
+            "--concurrency",
+            "3",
+            "--omp-bin",
+            str(mock_omp),
+            "--no-sandbox",
+        ],
+    )
+    assert res_judge.exit_code == 0, res_judge.output
+    assert "skipped" in res_judge.output.lower()

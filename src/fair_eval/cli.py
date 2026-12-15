@@ -198,11 +198,22 @@ def _print_verify_summary(results: list[tuple[str, str, VerifyResult, bool]]) ->
 
 def _print_judge_summary(results: list[tuple[str, str, JudgeResult, bool]]) -> None:
     for m_slug, e_slug, r, skipped in results:
-        tag = (
-            "skipped"
-            if skipped
-            else (f"{r.weighted_total:.1f}" if r.weighted_total is not None else "ERR")
-        )
+        if skipped:
+            tag = "skipped"
+        elif r.weighted_total is None:
+            if r.judge_count > 1:
+                failed = sum(
+                    1
+                    for j in r.judges
+                    if j.error is not None or j.weighted_total is None
+                )
+                tag = f"ERR ({failed}/{r.judge_count} failed)"
+            else:
+                tag = "ERR"
+        elif r.judge_count > 1 and r.score_std is not None:
+            tag = f"{r.weighted_total:.1f} (±{r.score_std:.1f}, {r.judge_count}/{r.judge_count})"
+        else:
+            tag = f"{r.weighted_total:.1f}"
         console.print(f"Judge {escape(m_slug)} / {escape(e_slug)}: {tag}")
 
 
@@ -303,6 +314,7 @@ def judge(
     trial: TrialOption = None,
     models: ModelsOption = None,
     evals: EvalsOption = None,
+    concurrency: ConcurrencyOption = None,
     force: Annotated[bool, typer.Option("--force", help="Re-judge verified candidates")] = False,
     omp_bin: OmpBinOption = "omp",
     no_sandbox: NoSandboxOption = False,
@@ -323,6 +335,7 @@ def judge(
                 omp_bin=omp_bin,
                 force=force,
                 references_root=output_dir,
+                concurrency=concurrency,
                 sandbox=backend,
                 sandbox_cfg=cfg.sandbox,
                 deny_paths=deny_paths,
@@ -396,6 +409,7 @@ async def _run_all_stages(
         omp_bin=omp_bin,
         force=force,
         references_root=output_dir,
+        concurrency=concurrency,
         sandbox=sandbox,
         sandbox_cfg=cfg.sandbox,
         deny_paths=deny_paths,
