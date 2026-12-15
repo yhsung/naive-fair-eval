@@ -293,3 +293,119 @@ def test_generate_reports_inside_trial_dir_includes_trial_id(tmp_path: Path):
     assert "Trial 001 · Generated at" in html_text
     assert "../m-alpha/arcade-games/index.html" in html_text
     assert "../m-alpha/arcade-games/.fair-eval/screenshots/index-initial.png" in html_text
+
+
+def test_generate_reports_multi_judge_minimalist_and_summary_v2(tmp_path: Path):
+    out_dir = tmp_path / "output"
+    cfg = BenchmarkConfig(
+        judges=[
+            JudgeConfig(slug="ja", model="prov/ja", thinking="high"),
+            JudgeConfig(slug="jb", model="prov/jb", thinking="medium"),
+            JudgeConfig(slug="jc", model="prov/jc", thinking="high"),
+        ],
+        models=[
+            ModelSpec(slug="m-alpha", model="prov/alpha", thinking="high"),
+        ],
+    )
+    ev1 = EvalConfig(
+        slug="eval-one",
+        title="Eval One",
+        tools=["read"],
+        rubric=[RubricItem(id="q", name="Quality", weight=100, description="Q")],
+        prompt="p1",
+    )
+    ev2 = EvalConfig(
+        slug="eval-two",
+        title="Eval Two",
+        tools=["read"],
+        rubric=[RubricItem(id="q", name="Quality", weight=100, description="Q")],
+        prompt="p2",
+    )
+
+    for ev_slug, total, std, spread in (
+        ("eval-one", 84.5, 3.2, 7.5),
+        ("eval-two", 85.9, 2.4, 5.0),
+    ):
+        _seed_pair(out_dir, "m-alpha", ev_slug, score=None, cost=0.10, passed=True)
+        meta = out_dir / "m-alpha" / ev_slug / ".fair-eval"
+        (meta / "judge.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "judged_at": "2026-12-15T12:00:00+08:00",
+                    "judge_count": 3,
+                    "judges": [
+                        {
+                            "schema_version": 1,
+                            "judge_slug": "ja",
+                            "judge_model": "prov/ja",
+                            "judge_thinking": "high",
+                            "candidate_id": "Candidate-a",
+                            "judged_at": "2026-12-15T12:00:00+08:00",
+                            "judge_cost_usd": 0.01,
+                            "scores": [
+                                {
+                                    "criterion_id": "q",
+                                    "weight": 100,
+                                    "score": 8.0,
+                                    "evidence": "SECRET_EVIDENCE_SHOULD_NOT_BE_IN_HTML",
+                                }
+                            ],
+                            "weighted_total": 80.0,
+                            "strengths": ["ok"],
+                            "weaknesses": [],
+                            "overall_comment": "SECRET_COMMENT_SHOULD_NOT_BE_IN_HTML",
+                        }
+                    ],
+                    "judge_cost_usd": 0.03,
+                    "skipped": False,
+                    "skip_reason": None,
+                    "scores": [
+                        {
+                            "criterion_id": "q",
+                            "weight": 100,
+                            "score": total / 10.0,
+                            "score_std": std / 10.0,
+                            "score_spread": spread / 10.0,
+                            "evidence": "",
+                        }
+                    ],
+                    "weighted_total": total,
+                    "score_std": std,
+                    "score_spread": spread,
+                    "strengths": [],
+                    "weaknesses": [],
+                    "overall_comment": "",
+                    "error": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    summary_p, md_p, html_p = generate_reports(cfg, [ev1, ev2], out_dir)
+    summary = json.loads(summary_p.read_text(encoding="utf-8"))
+    assert summary["schema_version"] == 2
+    assert summary["judge"] is None
+    assert len(summary["judges"]) == 3
+    row = summary["leaderboard"][0]
+    assert row["avg_score"] == 85.2
+    assert row["avg_score_std"] == 2.8
+    assert row["eval_score_stds"] == {"eval-one": 3.2, "eval-two": 2.4}
+    entry1 = summary["by_eval"]["eval-one"][0]
+    assert entry1["score_std"] == 3.2
+    assert entry1["score_spread"] == 7.5
+    assert entry1["judge_count"] == 3
+    assert len(entry1["judges"]) == 1
+
+    md_text = md_p.read_text(encoding="utf-8")
+    assert "Judges (3):" in md_text
+    assert "85.20 (±2.8)" in md_text
+    assert "84.5 (±3.2)" in md_text
+
+    html_text = html_p.read_text(encoding="utf-8")
+    assert "Judges (3):" in html_text
+    assert "85.20 (±2.8)" in html_text
+    assert "84.5/100 (±3.2)" in html_text
+    assert "Spread: 7.5 · 3 judges" in html_text
+    assert "SECRET_EVIDENCE_SHOULD_NOT_BE_IN_HTML" not in html_text
+    assert "SECRET_COMMENT_SHOULD_NOT_BE_IN_HTML" not in html_text

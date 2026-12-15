@@ -7,7 +7,13 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from fair_eval.config import BenchmarkConfig, EvalConfig, ModelSpec, effective_thinking
+from fair_eval.config import (
+    BenchmarkConfig,
+    EvalConfig,
+    JudgeConfig,
+    ModelSpec,
+    effective_thinking,
+)
 from fair_eval.io_utils import atomic_write_json, atomic_write_text
 
 _TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
@@ -27,6 +33,17 @@ def _as_float(value: Any) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
     return None
+
+
+def _format_judges_summary(judges: list[JudgeConfig], *, markdown: bool = False) -> str:
+    """Format single or multi-judge header summary for Markdown or HTML."""
+    if len(judges) == 1:
+        j = judges[0]
+        if markdown:
+            return f"Judge: `{j.model}` (thinking: `{j.thinking}`)"
+        return f"Judge: {j.model} (thinking: {j.thinking or 'default'})"
+    joined = ", ".join(f"{j.model} ({j.thinking or 'default'})" for j in judges)
+    return f"Judges ({len(judges)}): {joined}"
 
 
 def _collect_pair_artifacts(
@@ -50,6 +67,17 @@ def _collect_pair_artifacts(
     verify_errors = (verify_data.get("summary_errors") or []) if verify_data else []
     j_score = _as_float(judge_data.get("weighted_total")) if judge_data else None
     judge_error = judge_data.get("error") if judge_data else None
+
+    if judge_data and judge_data.get("schema_version", 1) >= 2:
+        judge_count = int(judge_data.get("judge_count") or 1)
+        score_std = _as_float(judge_data.get("score_std")) if judge_count > 1 else None
+        score_spread = _as_float(judge_data.get("score_spread")) if judge_count > 1 else None
+        raw_judges = judge_data.get("judges") or []
+    else:
+        judge_count = 1
+        score_std = None
+        score_spread = None
+        raw_judges = [judge_data] if judge_data else []
 
     html_links: list[dict[str, str]] = []
     screenshots: list[dict[str, str]] = []
@@ -80,8 +108,12 @@ def _collect_pair_artifacts(
         "verify_passed": v_passed,
         "verify_errors": verify_errors,
         "judge_score": j_score,
+        "score_std": score_std,
+        "score_spread": score_spread,
+        "judge_count": judge_count,
         "judge_error": judge_error,
         "scores": (judge_data.get("scores") or []) if judge_data else [],
+        "judges": raw_judges,
         "overall_comment": (judge_data.get("overall_comment") or "") if judge_data else "",
         "html_links": html_links,
         "screenshots": screenshots,
@@ -102,7 +134,9 @@ def _aggregate_results(
     for model_spec in selected_models:
         thinking = effective_thinking(model_spec, config.defaults)
         eval_scores: dict[str, float | None] = {}
+        eval_score_stds: dict[str, float | None] = {}
         valid_scores: list[float] = []
+        valid_stds: list[float] = []
         verify_passed = 0
         total_duration = 0.0
         total_cost: float | None = None
@@ -118,11 +152,18 @@ def _aggregate_results(
             if v_passed:
                 verify_passed += 1
             eval_scores[ev.slug] = j_score
+            e_std = entry["score_std"]
+            eval_score_stds[ev.slug] = (
+                e_std if j_score is not None and entry["judge_count"] > 1 else None
+            )
             if j_score is not None:
                 valid_scores.append(j_score)
+                if eval_score_stds[ev.slug] is not None:
+                    valid_stds.append(float(eval_score_stds[ev.slug]))
             by_eval[ev.slug].append(entry)
 
         avg_score = round(sum(valid_scores) / len(valid_scores), 2) if valid_scores else None
+        avg_score_std = round(sum(valid_stds) / len(valid_stds), 2) if valid_stds else None
         score_per_dollar = (
             round(avg_score / total_cost, 2)
             if avg_score is not None and total_cost is not None and total_cost > 0
@@ -134,7 +175,9 @@ def _aggregate_results(
                 "model_id": model_spec.model,
                 "thinking": thinking,
                 "avg_score": avg_score,
+                "avg_score_std": avg_score_std,
                 "eval_scores": eval_scores,
+                "eval_score_stds": eval_score_stds,
                 "verify_passed": verify_passed,
                 "eval_total": len(evals),
                 "total_duration_sec": round(total_duration, 2),
@@ -182,26 +225,38 @@ def _build_markdown(
         "Cost ($)",
         "Score/$",
     ]
+    judges = config.effective_judges
     md_lines = [
         "# fair-eval Leaderboard",
         "",
-        *( [f"- Trial: `{trial_id}`"] if trial_id is not None else [] ),
+        *([f"- Trial: `{trial_id}`"] if trial_id is not None else []),
         f"- Generated: `{generated_at}`",
-        f"- Judge: `{config.judge.model}` (thinking: `{config.judge.thinking}`)",
+        f"- {_format_judges_summary(judges, markdown=True)}",
         "",
         "| " + " | ".join(headers) + " |",
         "| " + " | ".join(["---"] * len(headers)) + " |",
     ]
     for idx, row in enumerate(leaderboard, start=1):
-        avg_s = f"{row['avg_score']:.2f}" if row["avg_score"] is not None else "N/A"
+        if row["avg_score"] is not None:
+            avg_s = (
+                f"{row['avg_score']:.2f} (±{row['avg_score_std']:.1f})"
+                if row.get("avg_score_std") is not None
+                else f"{row['avg_score']:.2f}"
+            )
+        else:
+            avg_s = "N/A"
         cost_s = f"${row['total_cost_usd']:.4f}" if row["total_cost_usd"] is not None else "N/A"
         spd_s = f"{row['score_per_dollar']:.1f}" if row["score_per_dollar"] is not None else "N/A"
-        ev_cells = [
-            f"{row['eval_scores'][e.slug]:.1f}"
-            if row["eval_scores"].get(e.slug) is not None
-            else "N/A"
-            for e in evals
-        ]
+        ev_cells = []
+        for e in evals:
+            sc = row["eval_scores"].get(e.slug)
+            st = (row.get("eval_score_stds") or {}).get(e.slug)
+            if sc is None:
+                ev_cells.append("N/A")
+            elif st is not None:
+                ev_cells.append(f"{sc:.1f} (±{st:.1f})")
+            else:
+                ev_cells.append(f"{sc:.1f}")
         cols = [
             str(idx),
             row["model_slug"],
@@ -285,11 +340,13 @@ def generate_reports(
     leaderboard, by_eval = _aggregate_results(config, selected_models, evals, output_dir)
     generated_at = datetime.now(UTC).astimezone().isoformat()
 
+    effective_judges = config.effective_judges
     summary = {
-        "schema_version": 1,
+        "schema_version": 2,
         "trial_id": trial_id,
         "generated_at": generated_at,
-        "judge": config.judge.model_dump(),
+        "judge": effective_judges[0].model_dump() if len(effective_judges) == 1 else None,
+        "judges": [j.model_dump() for j in effective_judges],
         "evals": [ev.slug for ev in evals],
         "leaderboard": leaderboard,
         "by_eval": by_eval,
@@ -312,8 +369,7 @@ def generate_reports(
     html_content = template.render(
         trial_id=trial_id,
         generated_at=generated_at,
-        judge_model=config.judge.model,
-        judge_thinking=config.judge.thinking,
+        judge_summary=_format_judges_summary(effective_judges, markdown=False),
         evals=evals,
         leaderboard=leaderboard,
         by_eval=by_eval,

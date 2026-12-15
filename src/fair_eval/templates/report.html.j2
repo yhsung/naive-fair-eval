@@ -46,7 +46,7 @@
     .links a { font-size: 12px; color: var(--accent); text-decoration: none; border: 1px solid #bfdbfe; padding: 3px 8px; border-radius: 6px; background: #eff6ff; }
     details { margin-top: 8px; font-size: 13px; }
     summary { cursor: pointer; font-weight: 600; color: var(--muted); }
-    .bar-row { display: grid; grid-template-columns: 120px 1fr 48px; align-items: center; gap: 8px; margin: 4px 0; font-size: 12px; }
+    .bar-row { display: grid; grid-template-columns: 120px 1fr 96px; align-items: center; gap: 8px; margin: 4px 0; font-size: 12px; }
     .bar-bg { background: #e2e8f0; height: 8px; border-radius: 4px; overflow: hidden; }
     .bar-fill { background: var(--accent); height: 100%; }
     #modal { display: none; position: fixed; inset: 0; background: rgba(15,23,42,0.82); z-index: 100; align-items: center; justify-content: center; padding: 24px; }
@@ -56,7 +56,7 @@
 <body>
 <header>
   <h1>fair-eval Benchmark Report</h1>
-  <p>{% if trial_id %}Trial {{ trial_id }} · {% endif %}Generated at {{ generated_at }} · Judge: {{ judge_model }} (thinking: {{ judge_thinking or 'default' }})</p>
+  <p>{% if trial_id %}Trial {{ trial_id }} · {% endif %}Generated at {{ generated_at }} · {{ judge_summary }}</p>
 </header>
 <main>
   <section>
@@ -81,10 +81,11 @@
           <td>#{{ loop.index }}</td>
           <td><strong>{{ row.model_slug }}</strong><br><small style="color:var(--muted)">{{ row.model_id }}</small></td>
           <td>{{ row.thinking or 'default' }}</td>
-          <td><strong>{{ '%.2f'|format(row.avg_score) if row.avg_score is not none else 'N/A' }}</strong></td>
+          <td><strong>{{ '%.2f'|format(row.avg_score) if row.avg_score is not none else 'N/A' }}{% if row.avg_score is not none and row.avg_score_std is not none %} (±{{ '%.1f'|format(row.avg_score_std) }}){% endif %}</strong></td>
           {% for ev in evals %}
             {% set cell = row.eval_scores.get(ev.slug) %}
-            <td>{{ '%.1f'|format(cell) if cell is not none else 'N/A' }}</td>
+            {% set cell_std = (row.eval_score_stds or {}).get(ev.slug) %}
+            <td>{{ '%.1f'|format(cell) if cell is not none else 'N/A' }}{% if cell is not none and cell_std is not none %} (±{{ '%.1f'|format(cell_std) }}){% endif %}</td>
           {% endfor %}
           <td>{{ row.verify_passed }} / {{ row.eval_total }}</td>
           <td>{{ '%.1f'|format(row.total_duration_sec) }}</td>
@@ -136,7 +137,11 @@
             </div>
             <div>
               {% if item.judge_score is not none %}
-                <strong>{{ '%.1f'|format(item.judge_score) }}/100</strong>
+                {% if item.judge_count > 1 and item.score_std is not none %}
+                  <strong title="Spread: {{ '%.1f'|format(item.score_spread or 0.0) }} · {{ item.judge_count }} judges">{{ '%.1f'|format(item.judge_score) }}/100 (±{{ '%.1f'|format(item.score_std) }})</strong>
+                {% else %}
+                  <strong>{{ '%.1f'|format(item.judge_score) }}/100</strong>
+                {% endif %}
               {% else %}
                 <strong>N/A</strong>
               {% endif %}
@@ -174,12 +179,14 @@
               <div class="bar-row">
                 <span>{{ sc.criterion_id }} ({{ sc.weight }}%)</span>
                 <div class="bar-bg"><div class="bar-fill" style="width: {{ (sc.score * 10)|round(1) }}%"></div></div>
-                <span>{{ '%.1f'|format(sc.score) }}/10</span>
+                <span>{{ '%.1f'|format(sc.score) }}/10{% if item.judge_count > 1 and sc.score_std is not none %} (±{{ '%.1f'|format(sc.score_std) }}){% endif %}</span>
               </div>
-              <p style="margin:2px 0 8px;color:var(--muted)">{{ sc.evidence }}</p>
+              {% if item.judge_count <= 1 and sc.evidence %}
+                <p style="margin:2px 0 8px;color:var(--muted)">{{ sc.evidence }}</p>
+              {% endif %}
               {% endfor %}
             {% endif %}
-            {% if item.overall_comment %}
+            {% if item.judge_count <= 1 and item.overall_comment %}
               <p><strong>Judge:</strong> {{ item.overall_comment }}</p>
             {% endif %}
             {% if item.judge_error %}
