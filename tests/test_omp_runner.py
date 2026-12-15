@@ -14,6 +14,7 @@ from fair_eval.config import (
     JudgeConfig,
     ModelSpec,
     RubricItem,
+    SandboxConfig,
 )
 from fair_eval.omp_runner import (
     build_candidate_command,
@@ -23,6 +24,7 @@ from fair_eval.omp_runner import (
     run_matrix,
     validate_omp_models,
 )
+from fair_eval.sandbox import NoopSandbox, SandboxUnavailableError
 
 
 def _make_eval() -> EvalConfig:
@@ -433,6 +435,7 @@ time.sleep(30)
         defaults,
         out_dir,
         omp_bin=str(fake_omp),
+        sandbox=NoopSandbox(),
     )
     assert res_to.status == "timeout"
     assert res_to.exit_code == -signal.SIGKILL
@@ -451,6 +454,7 @@ time.sleep(30)
             defaults,
             out_dir,
             omp_bin=str(fake_omp),
+            sandbox=NoopSandbox(),
         )
     )
     for _ in range(50):
@@ -541,6 +545,7 @@ time.sleep(30)
             DefaultsConfig(),
             tmp_path / "output",
             omp_bin=str(fake_omp),
+            sandbox=NoopSandbox(),
         )
     )
     await asyncio.wait_for(sigterm_sent.wait(), timeout=2.0)
@@ -557,3 +562,72 @@ time.sleep(30)
     await asyncio.sleep(0.05)
     assert not _is_pid_alive(pids["parent"])
     assert not _is_pid_alive(pids["child"])
+
+
+async def test_run_candidate_sandbox_staging_neutral_cwd_and_isolation(tmp_path: Path):
+    import sys
+
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    secret_prior = out_dir / "other-model" / "demo-eval" / "secret.html"
+    secret_prior.parent.mkdir(parents=True)
+    secret_prior.write_text("prior-model-secret", encoding="utf-8")
+
+    fake_omp = tmp_path / "omp"
+    fake_omp.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+cwd = pathlib.Path(next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--cwd=")))
+sess = pathlib.Path(next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--session-dir=")))
+sess.mkdir(parents=True, exist_ok=True)
+(sess / "session.jsonl").write_text('{{"s": 1}}\\n', encoding="utf-8")
+
+assert os.path.realpath(os.getcwd()) == os.path.realpath(str(cwd))
+assert "m-sandbox" not in str(cwd)
+assert "output" not in str(cwd)
+
+# Attempt to read prior model output
+try:
+    pathlib.Path({str(secret_prior)!r}).read_text(encoding="utf-8")
+    leak = "READ_ALLOWED"
+except PermissionError:
+    leak = "EPERM"
+
+(cwd / "index.html").write_text(f"<h1>{{leak}}</h1>", encoding="utf-8")
+os.symlink({str(secret_prior)!r}, cwd / "symlink-leak.html")
+print(json.dumps({{"type": "result", "usage": {{"input_tokens": 10, "output_tokens": 5}}, "cost_usd": 0.01}}))
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IEXEC)
+
+    res, skipped = await run_candidate(
+        _make_model(slug="m-sandbox", model="prov/sb"),
+        _make_eval(),
+        DefaultsConfig(),
+        out_dir,
+        omp_bin=str(fake_omp),
+    )
+    assert not skipped
+    assert res.status == "ok"
+    assert res.files_created == ["index.html"]
+    pair_dir = out_dir / "m-sandbox" / "demo-eval"
+    assert not (pair_dir / "symlink-leak.html").exists()
+    if sys.platform == "darwin":
+        assert res.sandbox_backend == "seatbelt"
+        assert (pair_dir / "index.html").read_text(encoding="utf-8") == "<h1>EPERM</h1>"
+
+
+async def test_run_candidate_fail_closed_on_sandbox_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("fair_eval.sandbox.sys.platform", "linux")
+    with pytest.raises(SandboxUnavailableError):
+        await run_candidate(
+            _make_model(),
+            _make_eval(),
+            DefaultsConfig(),
+            tmp_path / "output",
+            sandbox_cfg=SandboxConfig(mode="auto"),
+        )

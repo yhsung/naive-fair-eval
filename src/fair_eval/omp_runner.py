@@ -9,8 +9,8 @@ import os
 import shutil
 import signal
 import subprocess
-import tempfile
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -22,6 +22,7 @@ from fair_eval.config import (
     DefaultsConfig,
     EvalConfig,
     ModelSpec,
+    SandboxConfig,
     effective_max_cost,
     effective_max_time,
     effective_thinking,
@@ -32,6 +33,14 @@ from fair_eval.io_utils import (
     ensure_within_dir,
     iter_safe_pair_files,
     parse_duration_seconds,
+)
+from fair_eval.sandbox import (
+    SandboxBackend,
+    SandboxSpec,
+    format_eperm_hint,
+    resolve_sandbox_backend,
+    sandbox_workspace,
+    validate_extra_paths,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,6 +73,7 @@ class RunResult(BaseModel):
     omp_version: str | None = None
     command_args: list[str]
     error: str | None = None
+    sandbox_backend: str | None = None
 
 
 def get_omp_version(omp_bin: str = "omp") -> str | None:
@@ -84,15 +94,61 @@ def get_omp_version(omp_bin: str = "omp") -> str | None:
     return None
 
 
-def validate_omp_models(config: BenchmarkConfig, omp_bin: str = "omp") -> list[str]:
+def validate_omp_models(
+    config: BenchmarkConfig,
+    omp_bin: str = "omp",
+    *,
+    sandbox: SandboxBackend | None = None,
+    sandbox_cfg: SandboxConfig | None = None,
+    deny_paths: Sequence[Path] = (),
+) -> list[str]:
     """Validate configured models & judge against `omp models --json`."""
-    proc = subprocess.run(
-        [omp_bin, "models", "--json"],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    raw_cmd = [omp_bin, "models", "--json"]
+    if sandbox is not None:
+        sandbox.check_available()
+        cfg = sandbox_cfg if sandbox_cfg is not None else config.sandbox
+        with sandbox_workspace("validate") as ws:
+            extra_r = validate_extra_paths(
+                cfg.extra_read_paths,
+                deny_paths=deny_paths,
+                sandbox_parent=ws.sandbox_parent,
+            )
+            extra_w = validate_extra_paths(
+                cfg.extra_write_paths,
+                deny_paths=deny_paths,
+                sandbox_parent=ws.sandbox_parent,
+            )
+            spec = SandboxSpec(
+                stage="validate",
+                sandbox_parent=ws.sandbox_parent,
+                run_root=ws.run_root,
+                work_dir=ws.work_dir,
+                work_writable=False,
+                session_dir=ws.session_dir,
+                tmp_dir=ws.tmp_dir,
+                omp_bin=omp_bin,
+                deny_paths=tuple(deny_paths),
+                extra_read_paths=extra_r,
+                extra_write_paths=extra_w,
+            )
+            sb_cmd = sandbox.prepare_command(raw_cmd, spec)
+            proc = subprocess.run(
+                sb_cmd.argv,
+                cwd=str(sb_cmd.cwd),
+                env=sb_cmd.env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+    else:
+        proc = subprocess.run(
+            raw_cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
     if proc.returncode != 0:
         raise RuntimeError(
             f"`{omp_bin} models --json` failed ({proc.returncode}): {proc.stderr.strip()}"
@@ -328,8 +384,12 @@ async def run_candidate(
     force: bool = False,
     omp_version: str | None = None,
     trial_id: str | None = None,
+    *,
+    sandbox: SandboxBackend | None = None,
+    sandbox_cfg: SandboxConfig | None = None,
+    deny_paths: Sequence[Path] = (),
 ) -> tuple[RunResult, bool]:
-    """Run one sterile candidate evaluation in a clean workspace and persist `.fair-eval/` metadata."""
+    """Run one sterile candidate evaluation in an isolated sandbox workspace."""
     pair_dir = ensure_within_dir(output_dir / model_spec.slug / eval_cfg.slug, output_dir)
     meta_dir = pair_dir / ".fair-eval"
     run_json_path = meta_dir / "run.json"
@@ -342,30 +402,57 @@ async def run_candidate(
         except (OSError, ValidationError) as exc:
             logger.debug("Ignoring unreadable/invalid %s: %s", run_json_path, exc)
 
-    if pair_dir.exists():
-        ensure_within_dir(pair_dir, output_dir)
-        shutil.rmtree(pair_dir)
-    pair_dir.mkdir(parents=True, exist_ok=True)
+    cfg = sandbox_cfg if sandbox_cfg is not None else SandboxConfig()
+    backend = sandbox if sandbox is not None else resolve_sandbox_backend(cfg)
+    backend.check_available()
 
+    effective_deny: tuple[Path, ...] = tuple(
+        dict.fromkeys([*(Path(p) for p in deny_paths), output_dir.resolve()])
+    )
     max_time_sec = parse_duration_seconds(effective_max_time(eval_cfg, defaults))
     hard_timeout = max_time_sec + 60.0
     started_dt = datetime.now(UTC).astimezone()
     t0 = time.monotonic()
 
-    with tempfile.TemporaryDirectory(prefix="fair-eval-sess-") as tmp_sess:
-        session_dir = Path(tmp_sess)
+    with sandbox_workspace("run") as ws:
+        extra_r = validate_extra_paths(
+            cfg.extra_read_paths,
+            deny_paths=effective_deny,
+            sandbox_parent=ws.sandbox_parent,
+        )
+        extra_w = validate_extra_paths(
+            cfg.extra_write_paths,
+            deny_paths=effective_deny,
+            sandbox_parent=ws.sandbox_parent,
+        )
         cmd = build_candidate_command(
             omp_bin=omp_bin,
             model_spec=model_spec,
             eval_cfg=eval_cfg,
             defaults=defaults,
-            pair_dir=pair_dir,
-            session_dir=session_dir,
+            pair_dir=ws.work_dir,
+            session_dir=ws.session_dir,
         )
+        spec = SandboxSpec(
+            stage="run",
+            sandbox_parent=ws.sandbox_parent,
+            run_root=ws.run_root,
+            work_dir=ws.work_dir,
+            work_writable=True,
+            session_dir=ws.session_dir,
+            tmp_dir=ws.tmp_dir,
+            omp_bin=omp_bin,
+            deny_paths=effective_deny,
+            extra_read_paths=extra_r,
+            extra_write_paths=extra_w,
+        )
+        sandboxed = backend.prepare_command(cmd, spec)
         timed_out = False
         spawn_kwargs: dict[str, Any] = {"start_new_session": True} if os.name == "posix" else {}
         proc = await asyncio.create_subprocess_exec(
-            *cmd,
+            *sandboxed.argv,
+            cwd=str(sandboxed.cwd),
+            env=sandboxed.env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             **spawn_kwargs,
@@ -393,11 +480,22 @@ async def run_candidate(
         stdout_text = stdout_bytes.decode("utf-8", errors="replace")
         stderr_text = stderr_bytes.decode("utf-8", errors="replace")
 
+        if pair_dir.exists():
+            ensure_within_dir(pair_dir, output_dir)
+            shutil.rmtree(pair_dir)
+        pair_dir.mkdir(parents=True, exist_ok=True)
+
+        safe_files = iter_safe_pair_files(ws.work_dir)
+        for src, rel in safe_files:
+            dst = ensure_within_dir(pair_dir / rel, pair_dir)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
         meta_dir.mkdir(parents=True, exist_ok=True)
         atomic_write_text(meta_dir / "omp-events.jsonl", stdout_text)
         atomic_write_text(meta_dir / "stderr.log", stderr_text)
 
-        session_files = sorted(session_dir.rglob("*.jsonl"))
+        session_files = sorted(ws.session_dir.rglob("*.jsonl"))
         if session_files:
             shutil.copy2(session_files[0], meta_dir / "session.jsonl")
 
@@ -416,6 +514,9 @@ async def run_candidate(
     else:
         status = "error"
         err_msg = stderr_text.strip()[:500] or f"omp exited with code {exit_code}"
+        hint = format_eperm_hint(stderr_text, backend.name)
+        if hint:
+            err_msg = f"{err_msg}{hint}"
 
     redacted_cmd = cmd[:-1] + ["<prompt>"]
     result = RunResult(
@@ -435,6 +536,7 @@ async def run_candidate(
         omp_version=omp_version,
         command_args=redacted_cmd,
         error=err_msg,
+        sandbox_backend=backend.name,
     )
     atomic_write_json(run_json_path, result.model_dump())
     return result, False
@@ -449,8 +551,16 @@ async def run_matrix(
     omp_bin: str = "omp",
     force: bool = False,
     trial_id: str | None = None,
+    *,
+    sandbox: SandboxBackend | None = None,
+    sandbox_cfg: SandboxConfig | None = None,
+    deny_paths: Sequence[Path] = (),
 ) -> list[tuple[RunResult, bool]]:
     """Run all selected `(model, eval)` pairs concurrently up to the configured limit."""
+    cfg = sandbox_cfg if sandbox_cfg is not None else config.sandbox
+    backend = sandbox if sandbox is not None else resolve_sandbox_backend(cfg)
+    backend.check_available()
+
     output_dir.mkdir(parents=True, exist_ok=True)
     limit = concurrency if concurrency is not None else config.defaults.concurrency
     if limit < 1:
@@ -469,6 +579,9 @@ async def run_matrix(
                 force=force,
                 omp_version=omp_ver,
                 trial_id=trial_id,
+                sandbox=backend,
+                sandbox_cfg=cfg,
+                deny_paths=deny_paths,
             )
 
     tasks = [_worker(m, e) for m in models for e in evals]
