@@ -4,7 +4,14 @@ from pathlib import Path
 
 import pytest
 
-from fair_eval.config import BenchmarkConfig, EvalConfig, JudgeConfig, ModelSpec, RubricItem
+from fair_eval.config import (
+    BenchmarkConfig,
+    EvalConfig,
+    JudgeConfig,
+    ModelSpec,
+    RubricItem,
+    SandboxConfig,
+)
 from fair_eval.judge import (
     CriterionScore,
     JudgeResult,
@@ -16,6 +23,7 @@ from fair_eval.judge import (
     judge_matrix,
     stage_blind_bundle,
 )
+from fair_eval.sandbox import NoopSandbox, SandboxUnavailableError
 from fair_eval.verifier import PageVerifyResult, VerifyResult
 
 
@@ -278,6 +286,7 @@ sys.exit(0)
         judge_cfg=JudgeConfig(model="prov/judge", thinking="high", max_time="2m", max_cost=1.0),
         output_dir=out_dir,
         omp_bin=str(fake_omp),
+        sandbox=NoopSandbox(),
     )
     assert not skipped
     assert res.error is None
@@ -293,6 +302,7 @@ sys.exit(0)
         judge_cfg=JudgeConfig(model="prov/judge", thinking="high", max_time="2m", max_cost=1.0),
         output_dir=out_dir,
         omp_bin=str(fake_omp),
+        sandbox=NoopSandbox(),
     )
     assert cached_skipped
     assert cached.weighted_total == 70.0
@@ -508,3 +518,102 @@ sys.exit(0)
     assert res.error is None
     assert res.weighted_total == 86.0
     assert (pair_dir / ".fair-eval" / "judge.json").exists()
+
+
+async def test_judge_candidate_readonly_staging_and_output_blocked_under_seatbelt(tmp_path: Path):
+    import sys
+
+    out_root = tmp_path / "output"
+    trial_dir = out_root / "001"
+    ev = _sample_eval()
+    model_spec = ModelSpec(slug="secret-model", model="prov/secret", thinking="high")
+    pair_dir = trial_dir / model_spec.slug / ev.slug
+    shots = pair_dir / ".fair-eval" / "screenshots"
+    shots.mkdir(parents=True)
+    (pair_dir / "snake.html").write_text("<h1>Snake</h1>", encoding="utf-8")
+    (shots / "snake-initial.png").write_bytes(b"PNG")
+    (pair_dir / ".fair-eval" / "run.json").write_text('{"model_slug": "secret-model"}', encoding="utf-8")
+    (pair_dir / ".fair-eval" / "verify.json").write_text(
+        _sample_verify().model_dump_json(), encoding="utf-8"
+    )
+
+    fake_omp = tmp_path / "omp"
+    fake_omp.write_text(
+        f"""#!/usr/bin/env python3
+import json, pathlib, sys
+cwd = pathlib.Path(next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--cwd=")))
+sess = pathlib.Path(next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--session-dir=")))
+sess.mkdir(parents=True, exist_ok=True)
+
+# Judge must be able to read staging/verify_summary.json
+assert (cwd / "verify_summary.json").exists()
+
+# Under Seatbelt on macOS, writing into staging/ and reading output/ must fail
+if sys.platform == "darwin":
+    try:
+        (cwd / "tamper.txt").write_text("bad", encoding="utf-8")
+        raise AssertionError("staging should be read-only")
+    except PermissionError:
+        pass
+    try:
+        pathlib.Path({str(pair_dir / ".fair-eval" / "run.json")!r}).read_text(encoding="utf-8")
+        raise AssertionError("output/ should be unreadable")
+    except PermissionError:
+        pass
+
+prompt = sys.argv[-1]
+cid = "Candidate-" + prompt.split("Candidate-")[1].split()[0].strip(".,:")
+out = {{
+    "candidate_id": cid,
+    "scores": [
+        {{"criterion_id": "comp", "score": 9.0, "evidence": "ok"}},
+        {{"criterion_id": "fun", "score": 8.0, "evidence": "ok"}},
+    ],
+    "strengths": ["solid"],
+    "weaknesses": [],
+    "overall_comment": "good",
+}}
+print(json.dumps({{"type": "yield", "data": out, "cost_usd": 0.01}}))
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IEXEC)
+
+    res, skipped = await judge_candidate(
+        model_spec=model_spec,
+        eval_cfg=ev,
+        judge_cfg=JudgeConfig(model="prov/judge", thinking="high"),
+        output_dir=trial_dir,
+        omp_bin=str(fake_omp),
+        references_root=out_root,
+    )
+    assert not skipped
+    assert res.error is None
+    assert res.weighted_total == 84.0
+    if sys.platform == "darwin":
+        assert res.sandbox_backend == "seatbelt"
+
+
+async def test_judge_candidate_fail_closed_on_sandbox_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    out_dir = tmp_path / "output"
+    ev = _sample_eval()
+    m1 = ModelSpec(slug="m1", model="prov/m1")
+    pair_dir = out_dir / m1.slug / ev.slug
+    (pair_dir / ".fair-eval").mkdir(parents=True)
+    (pair_dir / "snake.html").write_text("<h1>Hi</h1>", encoding="utf-8")
+    (pair_dir / ".fair-eval" / "verify.json").write_text(
+        _sample_verify().model_dump_json(), encoding="utf-8"
+    )
+
+    monkeypatch.setattr("fair_eval.sandbox.sys.platform", "linux")
+    with pytest.raises(SandboxUnavailableError):
+        await judge_candidate(
+            model_spec=m1,
+            eval_cfg=ev,
+            judge_cfg=JudgeConfig(model="prov/judge"),
+            output_dir=out_dir,
+            sandbox_cfg=SandboxConfig(mode="auto"),
+        )

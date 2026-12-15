@@ -7,15 +7,22 @@ import logging
 import os
 import shutil
 import signal
-import tempfile
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from fair_eval.config import BenchmarkConfig, EvalConfig, JudgeConfig, ModelSpec, RubricItem
+from fair_eval.config import (
+    BenchmarkConfig,
+    EvalConfig,
+    JudgeConfig,
+    ModelSpec,
+    RubricItem,
+    SandboxConfig,
+)
 from fair_eval.io_utils import (
     atomic_write_json,
     ensure_within_dir,
@@ -23,6 +30,14 @@ from fair_eval.io_utils import (
     parse_duration_seconds,
 )
 from fair_eval.omp_runner import parse_omp_events
+from fair_eval.sandbox import (
+    SandboxBackend,
+    SandboxSpec,
+    format_eperm_hint,
+    resolve_sandbox_backend,
+    sandbox_workspace,
+    validate_extra_paths,
+)
 from fair_eval.verifier import VerifyResult
 
 logger = logging.getLogger(__name__)
@@ -50,6 +65,7 @@ class JudgeResult(BaseModel):
     weaknesses: list[str]
     overall_comment: str
     error: str | None = None
+    sandbox_backend: str | None = None
 
 
 def _now_iso() -> str:
@@ -369,6 +385,10 @@ async def judge_candidate(
     omp_bin: str = "omp",
     force: bool = False,
     references_root: Path | None = None,
+    *,
+    sandbox: SandboxBackend | None = None,
+    sandbox_cfg: SandboxConfig | None = None,
+    deny_paths: Sequence[Path] = (),
 ) -> tuple[JudgeResult, bool]:
     """Run blind multimodal Judge evaluation for a single `(model, eval)` candidate pair."""
     pair_dir = ensure_within_dir(output_dir / model_spec.slug / eval_cfg.slug, output_dir)
@@ -424,21 +444,52 @@ async def judge_candidate(
         atomic_write_json(judge_json_path, skipped_res.model_dump())
         return skipped_res, False
 
+    cfg = sandbox_cfg if sandbox_cfg is not None else SandboxConfig()
+    backend = sandbox if sandbox is not None else resolve_sandbox_backend(cfg)
+    backend.check_available()
+
     candidate_id = f"Candidate-{uuid.uuid4().hex[:8]}"
     ref_base = references_root if references_root is not None else output_dir
     references_dir = ensure_within_dir(ref_base / "_references" / eval_cfg.slug, ref_base)
     schema_obj = build_judge_schema(eval_cfg)
     weight_map = {r.id: r.weight for r in eval_cfg.rubric}
     hard_timeout = parse_duration_seconds(judge_cfg.max_time) + 60.0
+    effective_deny: tuple[Path, ...] = tuple(
+        dict.fromkeys(
+            [*(Path(p) for p in deny_paths), output_dir.resolve(), ref_base.resolve()]
+        )
+    )
 
-    with tempfile.TemporaryDirectory(prefix="fair-eval-judge-") as tmp_root_str:
-        tmp_root = Path(tmp_root_str)
-        staging_dir = tmp_root / "staging"
-        session_dir = tmp_root / "session"
-        staging_dir.mkdir()
-        session_dir.mkdir()
-        schema_path = tmp_root / "schema.json"
+    with sandbox_workspace("judge") as ws:
+        staging_dir = ws.work_dir
+        session_dir = ws.session_dir
+        schema_path = ws.run_root / "schema.json"
         atomic_write_json(schema_path, schema_obj)
+
+        extra_r = validate_extra_paths(
+            cfg.extra_read_paths,
+            deny_paths=effective_deny,
+            sandbox_parent=ws.sandbox_parent,
+        )
+        extra_w = validate_extra_paths(
+            cfg.extra_write_paths,
+            deny_paths=effective_deny,
+            sandbox_parent=ws.sandbox_parent,
+        )
+        spec = SandboxSpec(
+            stage="judge",
+            sandbox_parent=ws.sandbox_parent,
+            run_root=ws.run_root,
+            work_dir=staging_dir,
+            work_writable=False,
+            session_dir=session_dir,
+            tmp_dir=ws.tmp_dir,
+            omp_bin=omp_bin,
+            deny_paths=effective_deny,
+            extra_read_paths=extra_r,
+            extra_write_paths=extra_w,
+            extra_ro_files=(schema_path,),
+        )
 
         attached_images, prompt_text = stage_blind_bundle(
             pair_dir=pair_dir,
@@ -465,8 +516,11 @@ async def judge_candidate(
                 attached_images=attached_images,
                 prompt_text=prompt_text,
             )
+            sandboxed = backend.prepare_command(cmd, spec)
             proc = await asyncio.create_subprocess_exec(
-                *cmd,
+                *sandboxed.argv,
+                cwd=str(sandboxed.cwd),
+                env=sandboxed.env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 **spawn_kwargs,
@@ -494,6 +548,9 @@ async def judge_candidate(
                     f"Judge exited with code {proc.returncode} (attempt {attempt + 1}): "
                     f"{stderr_text.strip()[:300]}"
                 )
+                hint = format_eperm_hint(stderr_text, backend.name)
+                if hint:
+                    last_error = f"{last_error}{hint}"
                 continue
 
             try:
@@ -521,6 +578,7 @@ async def judge_candidate(
                     weaknesses=[str(x) for x in payload.get("weaknesses", [])],
                     overall_comment=str(payload.get("overall_comment", "")),
                     error=None,
+                    sandbox_backend=backend.name,
                 )
                 atomic_write_json(judge_json_path, result.model_dump())
                 return result, False
@@ -539,6 +597,7 @@ async def judge_candidate(
             weaknesses=[],
             overall_comment="Judge evaluation failed after retry.",
             error=last_error or "Unknown judge error",
+            sandbox_backend=backend.name,
         )
         atomic_write_json(judge_json_path, failed_result.model_dump())
         return failed_result, False
@@ -552,8 +611,16 @@ async def judge_matrix(
     omp_bin: str = "omp",
     force: bool = False,
     references_root: Path | None = None,
+    *,
+    sandbox: SandboxBackend | None = None,
+    sandbox_cfg: SandboxConfig | None = None,
+    deny_paths: Sequence[Path] = (),
 ) -> list[tuple[str, str, JudgeResult, bool]]:
     """Judge all selected `(model, eval)` pairs sequentially."""
+    cfg = sandbox_cfg if sandbox_cfg is not None else config.sandbox
+    backend = sandbox if sandbox is not None else resolve_sandbox_backend(cfg)
+    backend.check_available()
+
     results: list[tuple[str, str, JudgeResult, bool]] = []
     for m in models:
         for ev in evals:
@@ -565,6 +632,9 @@ async def judge_matrix(
                 omp_bin=omp_bin,
                 force=force,
                 references_root=references_root,
+                sandbox=backend,
+                sandbox_cfg=cfg,
+                deny_paths=deny_paths,
             )
             results.append((m.slug, ev.slug, res, skipped))
     return results
