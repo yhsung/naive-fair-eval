@@ -139,10 +139,35 @@ class ModelSpec(BaseModel):
         return _validate_thinking(v)
 
 
+SandboxMode = Literal["auto", "seatbelt", "off"]
+
+
+def _validate_path_list(values: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for raw in values:
+        stripped = raw.strip()
+        if not stripped:
+            raise ValueError("sandbox extra paths must not contain empty strings")
+        cleaned.append(stripped)
+    return cleaned
+
+
+class SandboxConfig(BaseModel):
+    mode: SandboxMode = "auto"
+    extra_read_paths: list[str] = Field(default_factory=list)
+    extra_write_paths: list[str] = Field(default_factory=list)
+
+    @field_validator("extra_read_paths", "extra_write_paths")
+    @classmethod
+    def _check_extra_paths(cls, v: list[str]) -> list[str]:
+        return _validate_path_list(v)
+
+
 class BenchmarkConfig(BaseModel):
     defaults: DefaultsConfig = Field(default_factory=DefaultsConfig)
     judge: JudgeConfig
     models: list[ModelSpec]
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
 
     @model_validator(mode="after")
     def _check_unique_slugs(self) -> BenchmarkConfig:

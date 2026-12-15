@@ -9,6 +9,7 @@ from fair_eval.config import (
     EvalConfig,
     ModelSpec,
     RubricItem,
+    SandboxConfig,
     effective_max_cost,
     effective_max_time,
     effective_thinking,
@@ -265,3 +266,59 @@ def test_trial_id_helpers_and_monotonic_allocation(tmp_path: Path):
     (out_dir / "011").write_text("not a dir", encoding="utf-8")
     with pytest.raises(ValueError, match="not a directory"):
         validate_trial_selector(out_dir, "11")
+
+
+def test_sandbox_config_defaults_and_validation(tmp_path: Path):
+    defaults_cfg = SandboxConfig()
+    assert defaults_cfg.mode == "auto"
+    assert defaults_cfg.extra_read_paths == []
+    assert defaults_cfg.extra_write_paths == []
+
+    # Backward compatibility: existing BenchmarkConfig YAML without `sandbox:` still validates
+    minimal_yaml = tmp_path / "minimal.yaml"
+    minimal_yaml.write_text(
+        """
+judge:
+  model: "prov/judge"
+models:
+  - slug: "m1"
+    model: "prov/m1"
+""",
+        encoding="utf-8",
+    )
+    loaded = load_benchmark_config(minimal_yaml)
+    assert loaded.sandbox.mode == "auto"
+    assert loaded.sandbox.extra_read_paths == []
+    assert loaded.sandbox.extra_write_paths == []
+
+    # Explicit valid sandbox block
+    custom_yaml = tmp_path / "custom.yaml"
+    custom_yaml.write_text(
+        """
+judge:
+  model: "prov/judge"
+sandbox:
+  mode: "seatbelt"
+  extra_read_paths:
+    - "~/.aws"
+  extra_write_paths:
+    - "~/.omp/agent/agent.db"
+models:
+  - slug: "m1"
+    model: "prov/m1"
+""",
+        encoding="utf-8",
+    )
+    custom = load_benchmark_config(custom_yaml)
+    assert custom.sandbox.mode == "seatbelt"
+    assert custom.sandbox.extra_read_paths == ["~/.aws"]
+    assert custom.sandbox.extra_write_paths == ["~/.omp/agent/agent.db"]
+
+    with pytest.raises(ValidationError):
+        SandboxConfig(mode="invalid-mode")  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        SandboxConfig(extra_read_paths=["   "])
+
+    with pytest.raises(ValidationError):
+        SandboxConfig(extra_write_paths=[""])
