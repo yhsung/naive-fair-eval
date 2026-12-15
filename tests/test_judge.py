@@ -1332,3 +1332,93 @@ async def test_judge_candidate_skipped_idempotency_v2_and_legacy_v1(tmp_path: Pa
     assert legacy_judge.stat().st_ino == v1_stat.st_ino
     assert legacy_judge.read_bytes() == v1_bytes
     assert json.loads(legacy_judge.read_text(encoding="utf-8"))["schema_version"] == 1
+
+
+async def test_judge_matrix_respects_semaphore_concurrency_and_order(tmp_path: Path):
+    from fair_eval.config import DefaultsConfig
+
+    out_dir = tmp_path / "output"
+    ev = _sample_eval()
+    models = [
+        ModelSpec(slug="m1", model="prov/m1"),
+        ModelSpec(slug="m2", model="prov/m2"),
+    ]
+    for m in models:
+        pair_dir = out_dir / m.slug / ev.slug
+        shots = pair_dir / ".fair-eval" / "screenshots"
+        shots.mkdir(parents=True)
+        (pair_dir / "snake.html").write_text("<h1>Snake</h1>", encoding="utf-8")
+        (shots / "snake-initial.png").write_bytes(b"PNG")
+        (pair_dir / ".fair-eval" / "verify.json").write_text(
+            _sample_verify().model_dump_json(), encoding="utf-8"
+        )
+
+    active_file = tmp_path / "active.txt"
+    peak_file = tmp_path / "peak.txt"
+    lock_file = tmp_path / "lock.txt"
+    active_file.write_text("0", encoding="utf-8")
+    peak_file.write_text("0", encoding="utf-8")
+
+    fake_omp = tmp_path / "omp"
+    fake_omp.write_text(
+        f"""#!/usr/bin/env python3
+import fcntl, json, pathlib, sys, time
+lock_p = pathlib.Path({str(lock_file)!r})
+active_p = pathlib.Path({str(active_file)!r})
+peak_p = pathlib.Path({str(peak_file)!r})
+with open(lock_p, "w") as lf:
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    cur = int(active_p.read_text()) + 1
+    active_p.write_text(str(cur))
+    peak = max(int(peak_p.read_text()), cur)
+    peak_p.write_text(str(peak))
+time.sleep(0.12)
+with open(lock_p, "w") as lf:
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    cur = int(active_p.read_text()) - 1
+    active_p.write_text(str(cur))
+
+prompt = sys.argv[-1]
+cid = "Candidate-" + prompt.split("Candidate-")[1].split()[0].strip(".,:")
+model = next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--model="))
+val = 8.0 if model == "prov/ja" else 9.0
+out = {{
+    "candidate_id": cid,
+    "scores": [
+        {{"criterion_id": "comp", "score": val, "evidence": "ok"}},
+        {{"criterion_id": "fun", "score": val, "evidence": "ok"}},
+    ],
+    "strengths": ["ok"],
+    "weaknesses": [],
+    "overall_comment": "ok",
+}}
+print(json.dumps({{"type": "yield", "data": out, "cost_usd": 0.01}}))
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IEXEC)
+
+    cfg = BenchmarkConfig(
+        defaults=DefaultsConfig(concurrency=1, judge_concurrency=2),
+        judges=[
+            JudgeConfig(slug="ja", model="prov/ja"),
+            JudgeConfig(slug="jb", model="prov/jb"),
+            JudgeConfig(slug="jc", model="prov/jc"),
+        ],
+        models=models,
+    )
+    # Override concurrency=3 over defaults.judge_concurrency=2 -> 2 models * 3 judges = 6 jobs, peak <= 3 and >= 2
+    res = await judge_matrix(
+        cfg,
+        models,
+        [ev],
+        out_dir,
+        omp_bin=str(fake_omp),
+        concurrency=3,
+        sandbox=NoopSandbox(),
+    )
+    assert [(m, e) for m, e, _, _ in res] == [("m1", "arcade-games"), ("m2", "arcade-games")]
+    assert all(r.weighted_total == pytest.approx(86.67) and not sk for _, _, r, sk in res)
+    peak = int(peak_file.read_text())
+    assert 2 <= peak <= 3

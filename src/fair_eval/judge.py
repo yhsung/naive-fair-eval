@@ -23,6 +23,7 @@ from fair_eval.config import (
     ModelSpec,
     RubricItem,
     SandboxConfig,
+    effective_judge_concurrency,
     resolve_judge_configs,
 )
 from fair_eval.io_utils import (
@@ -994,30 +995,37 @@ async def judge_matrix(
     force: bool = False,
     references_root: Path | None = None,
     *,
+    concurrency: int | None = None,
     sandbox: SandboxBackend | None = None,
     sandbox_cfg: SandboxConfig | None = None,
     deny_paths: Sequence[Path] = (),
 ) -> list[tuple[str, str, JudgeResult, bool]]:
-    """Judge all selected `(model, eval)` pairs."""
+    """Judge all selected `(model, eval)` pairs with Semaphore-bounded concurrency."""
     cfg = sandbox_cfg if sandbox_cfg is not None else config.sandbox
     backend = sandbox if sandbox is not None else resolve_sandbox_backend(cfg)
     backend.check_available()
 
+    effective_conc = effective_judge_concurrency(config.defaults, concurrency)
+    semaphore = asyncio.Semaphore(effective_conc)
     judge_cfgs = config.effective_judges
-    results: list[tuple[str, str, JudgeResult, bool]] = []
-    for m in models:
-        for ev in evals:
-            res, skipped = await judge_candidate(
-                model_spec=m,
-                eval_cfg=ev,
-                judge_cfg=judge_cfgs,
-                output_dir=output_dir,
-                omp_bin=omp_bin,
-                force=force,
-                references_root=references_root,
-                sandbox=backend,
-                sandbox_cfg=cfg,
-                deny_paths=deny_paths,
-            )
-            results.append((m.slug, ev.slug, res, skipped))
-    return results
+
+    async def _run_pair(
+        m: ModelSpec, ev: EvalConfig
+    ) -> tuple[str, str, JudgeResult, bool]:
+        res, skipped = await judge_candidate(
+            model_spec=m,
+            eval_cfg=ev,
+            judge_cfg=judge_cfgs,
+            output_dir=output_dir,
+            omp_bin=omp_bin,
+            force=force,
+            references_root=references_root,
+            semaphore=semaphore,
+            sandbox=backend,
+            sandbox_cfg=cfg,
+            deny_paths=deny_paths,
+        )
+        return (m.slug, ev.slug, res, skipped)
+
+    tasks = [_run_pair(m, ev) for m in models for ev in evals]
+    return list(await asyncio.gather(*tasks))
