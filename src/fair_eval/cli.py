@@ -29,6 +29,7 @@ from fair_eval.judge import JudgeResult, judge_matrix
 from fair_eval.omp_runner import RunResult, run_matrix, validate_omp_models
 from fair_eval.prepare import ReferenceCaptureMeta, prepare_all
 from fair_eval.reporter import generate_reports
+from fair_eval.sandbox import SandboxBackend, resolve_sandbox_backend
 from fair_eval.verifier import VerifyResult, verify_matrix
 
 app = typer.Typer(name="fair-eval", help="Isolated omp-based LLM evaluation benchmark suite.")
@@ -43,6 +44,10 @@ ConcurrencyOption = Annotated[
     int | None, typer.Option("--concurrency", help="Override defaults.concurrency")
 ]
 OmpBinOption = Annotated[str, typer.Option("--omp-bin", help="omp executable path")]
+NoSandboxOption = Annotated[
+    bool,
+    typer.Option("--no-sandbox", help="Disable OS-level sandbox (unsafe; for debugging or non-macOS)"),
+]
 TrialOption = Annotated[
     str | None,
     typer.Option(
@@ -104,8 +109,47 @@ def check_playwright_chromium() -> None:
             )
 
 
-def _run_validate(cfg: BenchmarkConfig, omp_bin: str) -> None:
-    warnings = validate_omp_models(cfg, omp_bin=omp_bin)
+def _build_deny_paths(
+    config: Path, evals_dir: Path, output_dir: Path | None = None
+) -> tuple[Path, ...]:
+    raw_items: list[Path] = [evals_dir, config, Path.cwd()]
+    if output_dir is not None:
+        raw_items.append(output_dir)
+    unique: list[Path] = []
+    seen: set[Path] = set()
+    for p in raw_items:
+        for cand in (p, p.resolve()):
+            if cand not in seen:
+                seen.add(cand)
+                unique.append(cand)
+    return tuple(unique)
+
+
+def _resolve_cli_sandbox(cfg: BenchmarkConfig, *, no_sandbox: bool) -> SandboxBackend:
+    backend = resolve_sandbox_backend(cfg.sandbox, no_sandbox=no_sandbox)
+    if backend.name == "off":
+        console.print(
+            "[yellow]Warning:[/yellow] OS-level sandbox is disabled; "
+            "candidates/judge can access local files."
+        )
+    backend.check_available()
+    return backend
+
+
+def _run_validate(
+    cfg: BenchmarkConfig,
+    omp_bin: str,
+    *,
+    sandbox: SandboxBackend,
+    deny_paths: tuple[Path, ...],
+) -> None:
+    warnings = validate_omp_models(
+        cfg,
+        omp_bin=omp_bin,
+        sandbox=sandbox,
+        sandbox_cfg=cfg.sandbox,
+        deny_paths=deny_paths,
+    )
     check_playwright_chromium()
     console.print("[green]Validation passed.[/green]")
     for w in warnings:
@@ -166,12 +210,15 @@ def validate(
     config: ConfigOption = Path("config/models.yaml"),
     evals_dir: EvalsDirOption = Path("evals"),
     omp_bin: OmpBinOption = "omp",
+    no_sandbox: NoSandboxOption = False,
 ) -> None:
     """Validate configs, omp model catalog, and Playwright Chromium."""
     with _cli_error_guard():
         cfg = load_benchmark_config(config)
         evals = load_all_evals(evals_dir)
-        _run_validate(cfg, omp_bin)
+        backend = _resolve_cli_sandbox(cfg, no_sandbox=no_sandbox)
+        deny_paths = _build_deny_paths(config, evals_dir)
+        _run_validate(cfg, omp_bin, sandbox=backend, deny_paths=deny_paths)
         console.print(f"Loaded {len(cfg.models)} model(s) and {len(evals)} eval(s).")
 
 
@@ -201,10 +248,13 @@ def run(
     concurrency: ConcurrencyOption = None,
     force: Annotated[bool, typer.Option("--force", help="Re-run completed candidates")] = False,
     omp_bin: OmpBinOption = "omp",
+    no_sandbox: NoSandboxOption = False,
 ) -> None:
     """Execute model x evaluation matrix under sterile omp isolation."""
     with _cli_error_guard():
         cfg, sel_models, sel_evals = _load_selected(config, evals_dir, models, evals)
+        backend = _resolve_cli_sandbox(cfg, no_sandbox=no_sandbox)
+        deny_paths = _build_deny_paths(config, evals_dir, output_dir)
         trial_id, trial_dir = resolve_trial_dir(output_dir, trial, create_new=True)
         console.print(f"Trial [bold]{escape(trial_id)}[/bold] ({escape(str(trial_dir))})")
         results = asyncio.run(
@@ -217,6 +267,9 @@ def run(
                 omp_bin=omp_bin,
                 force=force,
                 trial_id=trial_id,
+                sandbox=backend,
+                sandbox_cfg=cfg.sandbox,
+                deny_paths=deny_paths,
             )
         )
         _print_run_summary(results, trial_id=trial_id)
@@ -251,10 +304,13 @@ def judge(
     evals: EvalsOption = None,
     force: Annotated[bool, typer.Option("--force", help="Re-judge verified candidates")] = False,
     omp_bin: OmpBinOption = "omp",
+    no_sandbox: NoSandboxOption = False,
 ) -> None:
     """Run blind multimodal LLM-as-a-Judge scoring."""
     with _cli_error_guard():
         cfg, sel_models, sel_evals = _load_selected(config, evals_dir, models, evals)
+        backend = _resolve_cli_sandbox(cfg, no_sandbox=no_sandbox)
+        deny_paths = _build_deny_paths(config, evals_dir, output_dir)
         trial_id, trial_dir = resolve_trial_dir(output_dir, trial, create_new=False)
         console.print(f"Trial [bold]{escape(trial_id)}[/bold] ({escape(str(trial_dir))})")
         results = asyncio.run(
@@ -266,6 +322,9 @@ def judge(
                 omp_bin=omp_bin,
                 force=force,
                 references_root=output_dir,
+                sandbox=backend,
+                sandbox_cfg=cfg.sandbox,
+                deny_paths=deny_paths,
             )
         )
         _print_judge_summary(results)
@@ -304,6 +363,9 @@ async def _run_all_stages(
     concurrency: int | None,
     omp_bin: str,
     force: bool,
+    *,
+    sandbox: SandboxBackend,
+    deny_paths: tuple[Path, ...],
 ) -> tuple[str, Path]:
     prep_res = await prepare_all(sel_evals, output_dir, force=force)
     _print_prepare_summary(prep_res)
@@ -318,6 +380,9 @@ async def _run_all_stages(
         omp_bin=omp_bin,
         force=force,
         trial_id=trial_id,
+        sandbox=sandbox,
+        sandbox_cfg=cfg.sandbox,
+        deny_paths=deny_paths,
     )
     _print_run_summary(run_res, trial_id=trial_id)
     verify_res = await verify_matrix(sel_models, sel_evals, trial_dir, force=force)
@@ -330,6 +395,9 @@ async def _run_all_stages(
         omp_bin=omp_bin,
         force=force,
         references_root=output_dir,
+        sandbox=sandbox,
+        sandbox_cfg=cfg.sandbox,
+        deny_paths=deny_paths,
     )
     _print_judge_summary(judge_res)
     return trial_id, trial_dir
@@ -346,12 +414,20 @@ def run_all(
     concurrency: ConcurrencyOption = None,
     force: Annotated[bool, typer.Option("--force", help="Force re-run all stages")] = False,
     omp_bin: OmpBinOption = "omp",
+    no_sandbox: NoSandboxOption = False,
 ) -> None:
     """Run validate -> prepare -> run -> verify -> judge -> report end-to-end."""
     with _cli_error_guard():
         cfg, sel_models, sel_evals = _load_selected(config, evals_dir, models, evals)
         validate_trial_selector(output_dir, trial)
-        _run_validate(cfg.model_copy(update={"models": sel_models}), omp_bin)
+        backend = _resolve_cli_sandbox(cfg, no_sandbox=no_sandbox)
+        deny_paths = _build_deny_paths(config, evals_dir, output_dir)
+        _run_validate(
+            cfg.model_copy(update={"models": sel_models}),
+            omp_bin,
+            sandbox=backend,
+            deny_paths=deny_paths,
+        )
         trial_id, trial_dir = asyncio.run(
             _run_all_stages(
                 cfg=cfg,
@@ -362,6 +438,8 @@ def run_all(
                 concurrency=concurrency,
                 omp_bin=omp_bin,
                 force=force,
+                sandbox=backend,
+                deny_paths=deny_paths,
             )
         )
         summary_p, md_p, html_p = generate_reports(

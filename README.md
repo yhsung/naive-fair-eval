@@ -27,6 +27,7 @@ validate ─▶ prepare ─▶ run ─▶ verify ─▶ judge ─▶ report
 - Auxiliary model roles (`--smol`, `--slow`, `--plan`) are pinned to the candidate's own `model`.
 - Tool access is restricted strictly to the per-eval `tools:` allowlist (`--no-tools --tools=...`).
 - Benchmark metadata (`.fair-eval/`) is written only **after** the candidate `omp` subprocess exits, keeping the working directory clean during generation.
+- **OS-level app sandbox (macOS Seatbelt, fail-closed by default)**: Both `run` and `judge` execute inside isolated temporary workspaces under `<TMPDIR>/fair-eval-sandboxes/` wrapped by `/usr/bin/sandbox-exec`. Reads are denied across `$HOME`, `/Volumes`, `output/`, `evals/`, `config/`, and `~/.omp` history/sessions (allowing only minimal read-only `omp` auth/config files and the active workspace). Writes are globally denied except each run's own `session/`, `tmp/`, and `work/` (`judge` `staging/` is strictly read-only). Non-macOS hosts or failing probes abort fail-closed unless explicitly disabled via `--no-sandbox` or `sandbox.mode: off`.
 
 ---
 
@@ -71,18 +72,19 @@ Common subcommand options (pass after the subcommand, e.g., `fair-eval all --mod
 - `--evals SLUG1,SLUG2` (comma-separated eval slugs; `prepare`, `run`, `verify`, `judge`, `report`, `all`)
 - `--omp-bin PATH` (default: `omp`; `validate`, `run`, `judge`, `all`)
 - `--concurrency N` (overrides `defaults.concurrency`; `run`, `all`)
+- `--no-sandbox` (disables OS-level Seatbelt sandbox; `validate`, `run`, `judge`, `all`)
 
 ### Running Individual Stages
 
 | Command | Key Options | Description |
 | :--- | :--- | :--- |
-| `uv run fair-eval validate` | `--config`, `--evals-dir`, `--omp-bin` | Check YAML configs, `omp models --json`, and Chromium. |
+| `uv run fair-eval validate` | `--config`, `--evals-dir`, `--omp-bin`, `--no-sandbox` | Check YAML configs, `omp models --json`, and Chromium. |
 | `uv run fair-eval prepare` | `--evals`, `--force` | Capture `reference_urls` into `output/_references/`. |
-| `uv run fair-eval run` | `--trial`, `--models`, `--evals`, `--concurrency`, `--force`, `--omp-bin` | Execute candidate `(model, eval)` runs. |
+| `uv run fair-eval run` | `--trial`, `--models`, `--evals`, `--concurrency`, `--force`, `--omp-bin`, `--no-sandbox` | Execute candidate `(model, eval)` runs. |
 | `uv run fair-eval verify` | `--trial`, `--models`, `--evals`, `--force` | Verify HTML output and capture screenshots. |
-| `uv run fair-eval judge` | `--trial`, `--models`, `--evals`, `--force`, `--omp-bin` | Score verified outputs with the blind Judge. |
+| `uv run fair-eval judge` | `--trial`, `--models`, `--evals`, `--force`, `--omp-bin`, `--no-sandbox` | Score verified outputs with the blind Judge. |
 | `uv run fair-eval report` | `--trial`, `--models`, `--evals` | Generate `summary.json`, `leaderboard.md`, and `report.html`. |
-| `uv run fair-eval all` | `--trial`, `--models`, `--evals`, `--concurrency`, `--force`, `--omp-bin` | Run all stages end-to-end. |
+| `uv run fair-eval all` | `--trial`, `--models`, `--evals`, `--concurrency`, `--force`, `--omp-bin`, `--no-sandbox` | Run all stages end-to-end. |
 
 ### Trial Directories, Resuming & `--force`
 
@@ -187,6 +189,17 @@ Or append them into an existing trial (preserving previously completed models) a
 ```bash
 uv run fair-eval all --trial 001 --models my-model-low,my-model-high
 uv run fair-eval report --trial 001
+```
+
+### Sandbox Configuration
+
+By default, `validate`, `run`, `judge`, and `all` enforce the macOS Seatbelt sandbox fail-closed. You can configure `sandbox:` in `config/models.yaml` if your `omp` provider needs extra paths or if you are running on a non-macOS host:
+
+```yaml
+sandbox:
+  mode: "auto"            # "auto" (macOS Seatbelt, fail-closed) | "seatbelt" | "off"
+  extra_read_paths: []    # Optional extra read-only paths (e.g., "~/.aws")
+  extra_write_paths: []   # Optional extra writable paths (e.g., OAuth token refresh file)
 ```
 
 ---

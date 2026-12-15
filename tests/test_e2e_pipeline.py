@@ -1,5 +1,6 @@
 import json
 import stat
+import sys
 import threading
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -258,6 +259,14 @@ def test_full_pipeline_e2e_with_mock_omp_and_real_playwright(tmp_path: Path):
             )
         )
         assert run_002["trial_id"] == "002"
+        judge_001 = json.loads(
+            (trial_one / "model-good" / "mini-chart" / ".fair-eval" / "judge.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        if sys.platform == "darwin":
+            assert run_002["sandbox_backend"] == "seatbelt"
+            assert judge_001["sandbox_backend"] == "seatbelt"
     finally:
         srv.shutdown()
         srv.server_close()
@@ -594,3 +603,69 @@ def test_cli_handles_playwright_error_with_rich_markup_cleanly(
     )
     assert res_warn.exit_code == 0, res_warn.output
     assert "[bold]markup[/broken]" in res_warn.output
+
+
+def test_cli_no_sandbox_flag_and_fail_closed_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg_path = tmp_path / "models.yaml"
+    _write_two_model_config(cfg_path)
+    evals_dir = tmp_path / "evals"
+    _write_mini_chart_eval(evals_dir / "mini-chart")
+    mock_omp = _write_mock_omp(tmp_path / "omp")
+    out_dir = tmp_path / "output"
+    runner = CliRunner()
+
+    # --no-sandbox prints warning and records sandbox_backend == "off"
+    res = runner.invoke(
+        app,
+        [
+            "all",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--output-dir",
+            str(out_dir),
+            "--models",
+            "model-good",
+            "--evals",
+            "mini-chart",
+            "--omp-bin",
+            str(mock_omp),
+            "--no-sandbox",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "sandbox is disabled" in res.output.lower()
+    run_meta = json.loads(
+        (out_dir / "001" / "model-good" / "mini-chart" / ".fair-eval" / "run.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    judge_meta = json.loads(
+        (out_dir / "001" / "model-good" / "mini-chart" / ".fair-eval" / "judge.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert run_meta["sandbox_backend"] == "off"
+    assert judge_meta["sandbox_backend"] == "off"
+
+    # Fail-closed on unsupported platform / broken sandbox exits cleanly with code 1
+    monkeypatch.setattr("fair_eval.sandbox.sys.platform", "linux")
+    for subcmd in ("validate", "run", "judge", "all"):
+        args = [
+            subcmd,
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--omp-bin",
+            str(mock_omp),
+        ]
+        if subcmd != "validate":
+            args.extend(["--output-dir", str(out_dir)])
+        fail_res = runner.invoke(app, args)
+        assert fail_res.exit_code == 1
+        assert "Traceback" not in fail_res.output
+        assert "--no-sandbox" in fail_res.output
