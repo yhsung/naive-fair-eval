@@ -244,11 +244,36 @@ def sanitize_env(
     env = dict(base_env if base_env is not None else os.environ)
     env.pop("VIRTUAL_ENV", None)
     env.pop("OLDPWD", None)
+    # Strip parent omp-harness preload injections (e.g. when fair-eval itself is
+    # launched from inside an omp session): they point at files under the denied
+    # home tree, so a sandboxed child omp would fail to even start. Candidate
+    # runs are sterile by design, so these never legitimately apply to them.
+    for var in ("BUN_OPTIONS", "NODE_OPTIONS"):
+        env.pop(var, None)
+    for var in [k for k in env if k.startswith("PI_TOUCH_")]:
+        env.pop(var, None)
+    if "PYTHONPATH" in env:
+        kept = [
+            entry
+            for entry in env["PYTHONPATH"].split(os.pathsep)
+            if "touch-hook" not in Path(entry).parts
+        ]
+        if kept:
+            env["PYTHONPATH"] = os.pathsep.join(kept)
+        else:
+            env.pop("PYTHONPATH", None)
 
     work_real = spec.work_dir.resolve()
     tmp_real = spec.tmp_dir.resolve()
     env["PWD"] = str(work_real)
     env["TMPDIR"] = str(tmp_real)
+    # Redirect omp's daemon state (socket/token/db) into the writable sandbox
+    # tmp: on startup omp probes the host daemon socket and throws on EPERM
+    # instead of falling back, and candidates must never lease sessions
+    # against the host daemon. The redirected socket does not exist, so omp
+    # enrolls offline leases locally. A TCP endpoint override is dropped too.
+    env["OMP_DAEMON_DIR"] = str(tmp_real / "omp-daemon")
+    env.pop("OMP_DAEMON_TCP", None)
 
     deny_dirs: list[Path] = []
     for d in spec.deny_paths:
@@ -305,6 +330,13 @@ def build_seatbelt_profile(spec: SandboxSpec, *, home_real: Path | None = None) 
         lines.append(f"(allow file-write* (subpath {_sbpl_quote(str(work_dir))}))")
     for extra_w in spec.extra_write_paths:
         lines.append(f"(allow file-write* {_path_filter(extra_w.resolve())})")
+    if spec.stage == "judge":
+        # The judge attaches screenshots and omp persists them as content-
+        # addressed blobs under the agent dir; denying that write makes the
+        # judge exit 1 at shutdown. Write-only: reads stay denied below.
+        blobs_dir = (home / ".omp" / "agent" / "blobs").resolve()
+        lines.append(f'(allow file-write* (subpath {_sbpl_quote(str(blobs_dir))}))')
+        lines.append(f"(allow file-read-metadata (subpath {_sbpl_quote(str(blobs_dir))}))")
 
     lines.append(";; Strict read denials")
     deny_targets: list[Path] = []

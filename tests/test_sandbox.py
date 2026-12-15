@@ -191,6 +191,9 @@ def test_build_seatbelt_profile_and_sanitize_env(tmp_path: Path):
     profile_judge = build_seatbelt_profile(spec_judge, home_real=home)
     assert f'(allow file-write* (subpath "{work.resolve()}"))' not in profile_judge
     assert f'(allow file-write* (subpath "{sess.resolve()}"))' in profile_judge
+    blobs_dir = (home / ".omp" / "agent" / "blobs").resolve()
+    assert f'(allow file-write* (subpath "{blobs_dir}"))' in profile_judge
+    assert f'(allow file-write* (subpath "{blobs_dir}"))' not in profile_run
 
     env = sanitize_env(
         spec_run,
@@ -200,11 +203,25 @@ def test_build_seatbelt_profile_and_sanitize_env(tmp_path: Path):
             "OLDPWD": str(repo_root),
             "OPENAI_API_KEY": "sk-test",
             "HOME": str(home),
+            "BUN_OPTIONS": f"--preload={home}/.omp/agent/cache/touch-hook/abc/_omp_preload.cjs",
+            "NODE_OPTIONS": f'--require "{home}/.omp/agent/cache/touch-hook/abc/_omp_preload.cjs"',
+            "PI_TOUCH_SOCK": str(home / ".omp" / "run" / "daemon" / "touch.sock"),
+            "OMP_DAEMON_TCP": "127.0.0.1:9999",
+            "OMP_DAEMON_DIR": "/host/daemon",
+            "PYTHONPATH": os.pathsep.join(
+                [str(home / ".omp" / "agent" / "cache" / "touch-hook" / "abc"), "/srv/py/lib"]
+            ),
         },
         home_real=home,
     )
     assert "VIRTUAL_ENV" not in env
     assert "OLDPWD" not in env
+    assert "BUN_OPTIONS" not in env
+    assert "NODE_OPTIONS" not in env
+    assert "PI_TOUCH_SOCK" not in env
+    assert env["PYTHONPATH"] == "/srv/py/lib"
+    assert "OMP_DAEMON_TCP" not in env
+    assert env["OMP_DAEMON_DIR"] == str(tmp_dir.resolve() / "omp-daemon")
     assert env["PWD"] == str(work.resolve())
     assert env["TMPDIR"] == str(tmp_dir.resolve())
     assert env["OPENAI_API_KEY"] == "sk-test"
