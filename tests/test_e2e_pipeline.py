@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from typer.testing import CliRunner
 
-from fair_eval.cli import app, check_playwright_chromium
+from fair_eval.cli import _build_deny_paths, app, check_playwright_chromium
 
 
 class _QuietHandler(SimpleHTTPRequestHandler):
@@ -669,3 +669,63 @@ def test_cli_no_sandbox_flag_and_fail_closed_error(
         assert fail_res.exit_code == 1
         assert "Traceback" not in fail_res.output
         assert "--no-sandbox" in fail_res.output
+
+
+def test_build_deny_paths_normalizes_relative_and_cli_relative_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    real_ws = tmp_path / "real_ws"
+    real_ws.mkdir()
+    link_ws = tmp_path / "link_ws"
+    link_ws.symlink_to(real_ws)
+
+    _write_two_model_config(real_ws / "models.yaml")
+    _write_mini_chart_eval(real_ws / "evals" / "mini-chart")
+    mock_omp = _write_mock_omp(tmp_path / "omp")
+
+    monkeypatch.chdir(tmp_path)
+    deny_paths = _build_deny_paths(
+        Path("link_ws/models.yaml"), Path("link_ws/evals"), Path("link_ws/output")
+    )
+    assert deny_paths
+    assert all(p.is_absolute() for p in deny_paths)
+    assert (tmp_path.resolve() / "link_ws" / "evals") in deny_paths
+    assert (real_ws / "evals").resolve() in deny_paths
+    assert (real_ws / "models.yaml").resolve() in deny_paths
+    assert (real_ws / "output").resolve() in deny_paths
+
+    monkeypatch.chdir(real_ws)
+    runner = CliRunner()
+    val_res = runner.invoke(
+        app,
+        [
+            "validate",
+            "--config",
+            "models.yaml",
+            "--evals-dir",
+            "evals",
+            "--omp-bin",
+            str(mock_omp),
+        ],
+    )
+    assert val_res.exit_code == 0, val_res.output
+
+    run_res = runner.invoke(
+        app,
+        [
+            "run",
+            "--config",
+            "models.yaml",
+            "--evals-dir",
+            "evals",
+            "--output-dir",
+            "output",
+            "--models",
+            "model-good",
+            "--evals",
+            "mini-chart",
+            "--omp-bin",
+            str(mock_omp),
+        ],
+    )
+    assert run_res.exit_code == 0, run_res.output

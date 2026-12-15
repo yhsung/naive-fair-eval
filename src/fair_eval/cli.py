@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -118,7 +119,7 @@ def _build_deny_paths(
     unique: list[Path] = []
     seen: set[Path] = set()
     for p in raw_items:
-        for cand in (p, p.resolve()):
+        for cand in (Path(os.path.abspath(p)), p.resolve()):
             if cand not in seen:
                 seen.add(cand)
                 unique.append(cand)
