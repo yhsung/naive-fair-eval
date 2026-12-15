@@ -322,3 +322,133 @@ models:
 
     with pytest.raises(ValidationError):
         SandboxConfig(extra_write_paths=[""])
+
+
+def test_multi_judge_config_and_slug_derivation(tmp_path: Path):
+    from fair_eval.config import JudgeConfig, resolve_judge_configs
+
+    # 3-judge YAML with mixed explicit and omitted slugs
+    multi_yaml = tmp_path / "multi.yaml"
+    multi_yaml.write_text(
+        """
+defaults:
+  concurrency: 2
+  judge_concurrency: 3
+judges:
+  - slug: "judge-a"
+    model: "prov-a/model-1"
+    thinking: "high"
+    max_cost: 5.0
+  - model: "prov-b/Model_2"
+    thinking: "medium"
+  - model: "prov-c/model-3"
+    thinking: "low"
+models:
+  - slug: "m1"
+    model: "prov/m1"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_benchmark_config(multi_yaml)
+    assert cfg.judge is None
+    assert cfg.defaults.judge_concurrency == 3
+    assert [j.slug for j in cfg.effective_judges] == ["judge-a", "model_2", "model-3"]
+    assert [j.thinking for j in cfg.effective_judges] == ["high", "medium", "low"]
+
+    # Legacy single judge remains compatible via effective_judges
+    single_yaml = tmp_path / "single.yaml"
+    single_yaml.write_text(
+        """
+judge:
+  model: "prov/my-judge"
+  thinking: "high"
+models:
+  - slug: "m1"
+    model: "prov/m1"
+""",
+        encoding="utf-8",
+    )
+    single_cfg = load_benchmark_config(single_yaml)
+    assert single_cfg.judge is not None
+    assert len(single_cfg.effective_judges) == 1
+    assert single_cfg.effective_judges[0].slug == "my-judge"
+
+    # Same model with different thinking auto-disambiguates slugs
+    disambig = resolve_judge_configs(
+        [
+            JudgeConfig(model="prov/shared", thinking="low"),
+            JudgeConfig(model="prov/shared", thinking="high"),
+        ]
+    )
+    assert [j.slug for j in disambig] == ["shared-low", "shared-high"]
+
+    # Identical model + thinking without distinct slug fails
+    with pytest.raises(ValueError, match="Duplicate judge slug"):
+        resolve_judge_configs(
+            [
+                JudgeConfig(model="prov/shared", thinking="high"),
+                JudgeConfig(model="prov/shared", thinking="high"),
+            ]
+        )
+
+    # Both judge and judges configured fails
+    both_yaml = tmp_path / "both.yaml"
+    both_yaml.write_text(
+        """
+judge:
+  model: "prov/j1"
+judges:
+  - model: "prov/j2"
+models:
+  - slug: "m1"
+    model: "prov/m1"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="not both"):
+        load_benchmark_config(both_yaml)
+
+    # Neither judge nor judges configured fails
+    neither_yaml = tmp_path / "neither.yaml"
+    neither_yaml.write_text(
+        """
+models:
+  - slug: "m1"
+    model: "prov/m1"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="must be configured"):
+        load_benchmark_config(neither_yaml)
+
+    # Empty judges list fails
+    empty_yaml = tmp_path / "empty.yaml"
+    empty_yaml.write_text(
+        """
+judges: []
+models:
+  - slug: "m1"
+    model: "prov/m1"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="must not be empty"):
+        load_benchmark_config(empty_yaml)
+
+
+def test_effective_judge_concurrency():
+    from fair_eval.config import effective_judge_concurrency
+
+    with pytest.raises(ValidationError):
+        DefaultsConfig(judge_concurrency=0)
+
+    d_default = DefaultsConfig(concurrency=2)
+    assert effective_judge_concurrency(d_default) == 2
+    assert effective_judge_concurrency(d_default, override=4) == 4
+
+    d_custom = DefaultsConfig(concurrency=2, judge_concurrency=3)
+    assert effective_judge_concurrency(d_custom) == 3
+    assert effective_judge_concurrency(d_custom, override=5) == 5
+
+    with pytest.raises(ValueError, match="concurrency must be >= 1"):
+        effective_judge_concurrency(d_custom, override=0)

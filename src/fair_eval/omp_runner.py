@@ -163,7 +163,7 @@ def validate_omp_models(
     missing: list[str] = []
 
     to_check: list[tuple[str, str, str | None]] = [
-        ("judge", config.judge.model, config.judge.thinking),
+        *[(f"judge:{j.slug}", j.model, j.thinking) for j in config.effective_judges],
         *[
             (m.slug, m.model, effective_thinking(m, config.defaults))
             for m in config.models

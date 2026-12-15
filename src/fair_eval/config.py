@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -55,6 +57,7 @@ class DefaultsConfig(BaseModel):
     max_time: int | str = "15m"
     max_cost: float = 2.0
     concurrency: int = 2
+    judge_concurrency: int | None = None
     thinking: str | None = None
 
     @field_validator("max_time")
@@ -77,6 +80,13 @@ class DefaultsConfig(BaseModel):
             raise ValueError("concurrency must be >= 1")
         return v
 
+    @field_validator("judge_concurrency")
+    @classmethod
+    def _check_judge_concurrency(cls, v: int | None) -> int | None:
+        if v is not None and v < 1:
+            raise ValueError("judge_concurrency must be >= 1")
+        return v
+
     @field_validator("thinking")
     @classmethod
     def _check_thinking(cls, v: str | None) -> str | None:
@@ -84,10 +94,18 @@ class DefaultsConfig(BaseModel):
 
 
 class JudgeConfig(BaseModel):
+    slug: str | None = None
     model: str
     thinking: str | None = "high"
     max_time: int | str = "5m"
     max_cost: float = 1.0
+
+    @field_validator("slug")
+    @classmethod
+    def _check_slug(cls, v: str | None) -> str | None:
+        if v is not None:
+            return _validate_slug(v)
+        return None
 
     @field_validator("model")
     @classmethod
@@ -113,6 +131,46 @@ class JudgeConfig(BaseModel):
         if v <= 0:
             raise ValueError("judge.max_cost must be > 0")
         return v
+
+
+def _derive_judge_slug(
+    model: str, thinking: str | None, *, include_thinking: bool = False
+) -> str:
+    tail = model.split("/")[-1].strip().lower()
+    cleaned = re.sub(r"[^a-z0-9._-]+", "-", tail).strip("._-")
+    base = cleaned if cleaned and cleaned[0].isalnum() else "judge"
+    slug = f"{base}-{thinking or 'default'}" if include_thinking else base
+    return _validate_slug(slug)
+
+
+def resolve_judge_configs(judges: Sequence[JudgeConfig]) -> list[JudgeConfig]:
+    """Return JudgeConfig copies with deterministic, unique non-empty slugs."""
+    if not judges:
+        raise ValueError("judges list must not be empty")
+    initial = [
+        j.slug
+        if j.slug is not None
+        else _derive_judge_slug(j.model, j.thinking, include_thinking=False)
+        for j in judges
+    ]
+    counts = Counter(initial)
+    final_slugs = [
+        _derive_judge_slug(j.model, j.thinking, include_thinking=True)
+        if j.slug is None and counts[slug] > 1
+        else slug
+        for j, slug in zip(judges, initial, strict=True)
+    ]
+    seen: set[str] = set()
+    for slug in final_slugs:
+        if slug in seen:
+            raise ValueError(
+                f"Duplicate judge slug: {slug!r}; specify explicit unique slug"
+            )
+        seen.add(slug)
+    return [
+        j.model_copy(update={"slug": slug})
+        for j, slug in zip(judges, final_slugs, strict=True)
+    ]
 
 
 class ModelSpec(BaseModel):
@@ -165,12 +223,13 @@ class SandboxConfig(BaseModel):
 
 class BenchmarkConfig(BaseModel):
     defaults: DefaultsConfig = Field(default_factory=DefaultsConfig)
-    judge: JudgeConfig
+    judge: JudgeConfig | None = None
+    judges: list[JudgeConfig] | None = None
     models: list[ModelSpec]
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
 
     @model_validator(mode="after")
-    def _check_unique_slugs(self) -> BenchmarkConfig:
+    def _check_unique_slugs_and_judges(self) -> BenchmarkConfig:
         if not self.models:
             raise ValueError("models list must not be empty")
         seen: set[str] = set()
@@ -178,7 +237,20 @@ class BenchmarkConfig(BaseModel):
             if item.slug in seen:
                 raise ValueError(f"Duplicate model slug: {item.slug!r}")
             seen.add(item.slug)
+
+        if self.judge is not None and self.judges is not None:
+            raise ValueError("Configure either 'judge' or 'judges', not both")
+        if self.judge is None and self.judges is None:
+            raise ValueError("Either 'judge' or 'judges' must be configured")
+
+        raw_judges = [self.judge] if self.judge is not None else (self.judges or [])
+        resolve_judge_configs(raw_judges)
         return self
+
+    @property
+    def effective_judges(self) -> list[JudgeConfig]:
+        raw = [self.judge] if self.judge is not None else (self.judges or [])
+        return resolve_judge_configs(raw)
 
 
 class ReferenceUrlSpec(BaseModel):
@@ -364,3 +436,15 @@ def effective_max_time(eval_cfg: EvalConfig, defaults: DefaultsConfig) -> int | 
 
 def effective_max_cost(eval_cfg: EvalConfig, defaults: DefaultsConfig) -> float:
     return eval_cfg.max_cost if eval_cfg.max_cost is not None else defaults.max_cost
+
+
+def effective_judge_concurrency(
+    defaults: DefaultsConfig, override: int | None = None
+) -> int:
+    if override is not None:
+        if override < 1:
+            raise ValueError("concurrency must be >= 1")
+        return override
+    if defaults.judge_concurrency is not None:
+        return defaults.judge_concurrency
+    return defaults.concurrency

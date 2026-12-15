@@ -701,3 +701,45 @@ sys.exit(0)
     assert (pair2_meta / "run.json").is_file()
     assert not (pair2_meta / "session.jsonl").exists()
 
+
+def test_validate_omp_models_multi_judge(tmp_path: Path):
+    fake_omp = tmp_path / "omp"
+    fake_omp.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+if sys.argv[1:3] == ["models", "--json"]:
+    print(json.dumps({"models": [
+        {"selector": "prov/mod", "id": "mod", "thinking": ["high"]},
+        {"selector": "prov/j1", "id": "j1", "thinking": ["high"]},
+        {"selector": "prov/j2", "id": "j2", "thinking": ["medium", "high"]},
+        {"selector": "prov/j3", "id": "j3", "thinking": ["low"]}
+    ]}))
+    sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IEXEC)
+
+    cfg = BenchmarkConfig(
+        judges=[
+            JudgeConfig(slug="ja", model="prov/j1", thinking="high"),
+            JudgeConfig(slug="jb", model="prov/j2", thinking="medium"),
+            JudgeConfig(slug="jc", model="prov/j3", thinking="high"),
+        ],
+        models=[_make_model()],
+    )
+    warnings = validate_omp_models(cfg, omp_bin=str(fake_omp))
+    assert len(warnings) == 1
+    assert "judge:jc" in warnings[0]
+    assert "thinking='high'" in warnings[0]
+
+    bad_cfg = BenchmarkConfig(
+        judges=[
+            JudgeConfig(slug="ja", model="prov/j1", thinking="high"),
+            JudgeConfig(slug="jb", model="prov/missing-j2", thinking="high"),
+        ],
+        models=[_make_model()],
+    )
+    with pytest.raises(ValueError, match=r"judge:jb.*prov/missing-j2"):
+        validate_omp_models(bad_cfg, omp_bin=str(fake_omp))
+
