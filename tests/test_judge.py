@@ -13,8 +13,11 @@ from fair_eval.config import (
     SandboxConfig,
 )
 from fair_eval.judge import (
+    AggregatedCriterionScore,
     CriterionScore,
     JudgeResult,
+    SingleJudgeResult,
+    aggregate_judge_results,
     build_judge_command,
     build_judge_schema,
     compute_weighted_total,
@@ -617,3 +620,308 @@ async def test_judge_candidate_fail_closed_on_sandbox_unavailable(
             output_dir=out_dir,
             sandbox_cfg=SandboxConfig(mode="auto"),
         )
+
+
+def test_aggregate_judge_results_three_judges_single_judge_and_partial_failure():
+    ev = _sample_eval()
+    r1 = SingleJudgeResult(
+        judge_slug="ja",
+        judge_model="prov/ja",
+        judge_thinking="high",
+        candidate_id="Candidate-1",
+        judged_at="2026-12-15T10:00:00+08:00",
+        judge_cost_usd=0.02,
+        scores=[
+            CriterionScore(criterion_id="comp", weight=40, score=7.0, evidence="e1c"),
+            CriterionScore(criterion_id="fun", weight=60, score=7.0, evidence="e1f"),
+        ],
+        weighted_total=70.0,
+        strengths=["s1"],
+        weaknesses=["w1"],
+        overall_comment="c1",
+        sandbox_backend="seatbelt",
+    )
+    r2 = SingleJudgeResult(
+        judge_slug="jb",
+        judge_model="prov/jb",
+        judge_thinking="medium",
+        candidate_id="Candidate-2",
+        judged_at="2026-12-15T10:00:01+08:00",
+        judge_cost_usd=0.03,
+        scores=[
+            CriterionScore(criterion_id="comp", weight=40, score=8.0, evidence="e2c"),
+            CriterionScore(criterion_id="fun", weight=60, score=8.0, evidence="e2f"),
+        ],
+        weighted_total=80.0,
+        strengths=["s2"],
+        weaknesses=["w2"],
+        overall_comment="c2",
+        sandbox_backend="seatbelt",
+    )
+    r3 = SingleJudgeResult(
+        judge_slug="jc",
+        judge_model="prov/jc",
+        judge_thinking="high",
+        candidate_id="Candidate-3",
+        judged_at="2026-12-15T10:00:02+08:00",
+        judge_cost_usd=0.04,
+        scores=[
+            CriterionScore(criterion_id="comp", weight=40, score=9.0, evidence="e3c"),
+            CriterionScore(criterion_id="fun", weight=60, score=9.0, evidence="e3f"),
+        ],
+        weighted_total=90.0,
+        strengths=["s3"],
+        weaknesses=["w3"],
+        overall_comment="c3",
+        sandbox_backend="seatbelt",
+    )
+
+    agg3 = aggregate_judge_results([r1, r2, r3], ev.rubric)
+    assert agg3.schema_version == 2
+    assert agg3.judge_count == 3
+    assert agg3.error is None
+    assert agg3.weighted_total == 80.0
+    assert agg3.score_std == 8.16
+    assert agg3.score_spread == 20.0
+    assert agg3.judge_cost_usd == pytest.approx(0.09)
+    assert agg3.overall_comment == ""
+    assert agg3.strengths == []
+    assert agg3.weaknesses == []
+    assert [s.criterion_id for s in agg3.scores] == ["comp", "fun"]
+    assert isinstance(agg3.scores[0], AggregatedCriterionScore)
+    assert agg3.scores[0].score == 8.0
+    assert agg3.scores[0].score_std == 0.82
+    assert agg3.scores[0].score_spread == 2.0
+    assert agg3.scores[0].evidence == ""
+    assert agg3.sandbox_backend == "seatbelt"
+
+    # Single judge preserves evidence and text summary
+    agg1 = aggregate_judge_results([r1], ev.rubric)
+    assert agg1.judge_count == 1
+    assert agg1.weighted_total == 70.0
+    assert agg1.score_std == 0.0
+    assert agg1.score_spread == 0.0
+    assert agg1.overall_comment == "c1"
+    assert agg1.strengths == ["s1"]
+    assert agg1.weaknesses == ["w1"]
+    assert agg1.scores[0].evidence == "e1c"
+
+    # Strict all-or-nothing on partial failure
+    r3_fail = r3.model_copy(
+        update={
+            "scores": [],
+            "weighted_total": None,
+            "error": "Judge timed out",
+        }
+    )
+    agg_fail = aggregate_judge_results([r1, r2, r3_fail], ev.rubric)
+    assert agg_fail.weighted_total is None
+    assert agg_fail.score_std is None
+    assert agg_fail.score_spread is None
+    assert agg_fail.scores == []
+    assert agg_fail.error is not None
+    assert "1/3 judge(s) failed" in agg_fail.error
+    assert "jc: Judge timed out" in agg_fail.error
+    assert "2/3 succeeded" in agg_fail.overall_comment
+    assert len(agg_fail.judges) == 3
+    assert agg_fail.judge_cost_usd == pytest.approx(0.09)
+
+
+async def test_judge_candidate_three_judges_partial_failure_resume_and_auto_invalidation(
+    tmp_path: Path,
+):
+    out_dir = tmp_path / "output"
+    ev = _sample_eval()
+    model_spec = ModelSpec(slug="m1", model="prov/m1", thinking="high")
+    pair_dir = out_dir / model_spec.slug / ev.slug
+    shots = pair_dir / ".fair-eval" / "screenshots"
+    shots.mkdir(parents=True)
+    (pair_dir / "snake.html").write_text("<h1>Snake</h1>", encoding="utf-8")
+    (shots / "snake-initial.png").write_bytes(b"PNG")
+    (pair_dir / ".fair-eval" / "verify.json").write_text(
+        _sample_verify().model_dump_json(), encoding="utf-8"
+    )
+
+    calls_file = tmp_path / "calls.jsonl"
+    mode_file = tmp_path / "mode.txt"
+    mode_file.write_text("fail_jb", encoding="utf-8")
+
+    fake_omp = tmp_path / "omp"
+    fake_omp.write_text(
+        f"""#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+model = next(a.split("=", 1)[1] for a in args if a.startswith("--model="))
+thinking = next((a.split("=", 1)[1] for a in args if a.startswith("--thinking=")), None)
+with open({str(calls_file)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"model": model, "thinking": thinking}}) + "\\n")
+
+mode = pathlib.Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+if model == "prov/jb" and mode == "fail_jb":
+    sys.stderr.write("temporary provider error")
+    sys.exit(1)
+
+prompt = args[-1]
+cid = "Candidate-" + prompt.split("Candidate-")[1].split()[0].strip(".,:")
+score_map = {{"prov/ja": 7.0, "prov/jb": 8.0, "prov/jc": 9.0, "prov/jd": 10.0}}
+val = score_map[model]
+out = {{
+    "candidate_id": cid,
+    "scores": [
+        {{"criterion_id": "comp", "score": val, "evidence": f"from {{model}}"}},
+        {{"criterion_id": "fun", "score": val, "evidence": f"from {{model}}"}},
+    ],
+    "strengths": [model],
+    "weaknesses": [],
+    "overall_comment": f"comment {{model}}",
+}}
+print(json.dumps({{"type": "yield", "data": out, "cost_usd": 0.01}}))
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IEXEC)
+
+    judges_v1 = [
+        JudgeConfig(slug="ja", model="prov/ja", thinking="high"),
+        JudgeConfig(slug="jb", model="prov/jb", thinking="medium"),
+        JudgeConfig(slug="jc", model="prov/jc", thinking="high"),
+    ]
+
+    # Run 1: jb fails twice -> ja & jc cached, aggregated weighted_total is None
+    res1, skipped1 = await judge_candidate(
+        model_spec=model_spec,
+        eval_cfg=ev,
+        judge_cfg=judges_v1,
+        output_dir=out_dir,
+        omp_bin=str(fake_omp),
+        sandbox=NoopSandbox(),
+    )
+    assert not skipped1
+    assert res1.weighted_total is None
+    assert res1.error is not None and "1/3 judge(s) failed" in res1.error
+    assert (pair_dir / ".fair-eval" / "judges" / "ja.json").exists()
+    assert (pair_dir / ".fair-eval" / "judges" / "jb.json").exists()
+    assert (pair_dir / ".fair-eval" / "judges" / "jc.json").exists()
+
+    # Run 2: jb fixed -> ONLY jb runs (1 call), ja & jc hit cache, aggregated total = 80.0
+    calls_file.unlink()
+    mode_file.write_text("ok", encoding="utf-8")
+    res2, skipped2 = await judge_candidate(
+        model_spec=model_spec,
+        eval_cfg=ev,
+        judge_cfg=judges_v1,
+        output_dir=out_dir,
+        omp_bin=str(fake_omp),
+        sandbox=NoopSandbox(),
+    )
+    assert not skipped2
+    assert res2.error is None
+    assert res2.weighted_total == 80.0
+    assert res2.score_std == 8.16
+    assert res2.score_spread == 20.0
+    calls2 = [json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines()]
+    assert calls2 == [{"model": "prov/jb", "thinking": "medium"}]
+
+    # Run 3: unchanged config -> full cache hit (0 calls)
+    calls_file.unlink()
+    res3, skipped3 = await judge_candidate(
+        model_spec=model_spec,
+        eval_cfg=ev,
+        judge_cfg=judges_v1,
+        output_dir=out_dir,
+        omp_bin=str(fake_omp),
+        sandbox=NoopSandbox(),
+    )
+    assert skipped3
+    assert res3.weighted_total == 80.0
+    assert not calls_file.exists()
+
+    # Run 4: change jb thinking only -> ONLY jb re-runs
+    judges_v2 = [
+        JudgeConfig(slug="ja", model="prov/ja", thinking="high"),
+        JudgeConfig(slug="jb", model="prov/jb", thinking="high"),
+        JudgeConfig(slug="jc", model="prov/jc", thinking="high"),
+    ]
+    res4, skipped4 = await judge_candidate(
+        model_spec=model_spec,
+        eval_cfg=ev,
+        judge_cfg=judges_v2,
+        output_dir=out_dir,
+        omp_bin=str(fake_omp),
+        sandbox=NoopSandbox(),
+    )
+    assert not skipped4
+    assert res4.weighted_total == 80.0
+    calls4 = [json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines()]
+    assert calls4 == [{"model": "prov/jb", "thinking": "high"}]
+
+    # Run 5: remove jb from panel -> rebuilds judge.json from ja & jc caches with 0 omp calls
+    calls_file.unlink()
+    judges_v3 = [
+        JudgeConfig(slug="ja", model="prov/ja", thinking="high"),
+        JudgeConfig(slug="jc", model="prov/jc", thinking="high"),
+    ]
+    res5, skipped5 = await judge_candidate(
+        model_spec=model_spec,
+        eval_cfg=ev,
+        judge_cfg=judges_v3,
+        output_dir=out_dir,
+        omp_bin=str(fake_omp),
+        sandbox=NoopSandbox(),
+    )
+    assert not skipped5
+    assert res5.judge_count == 2
+    assert res5.weighted_total == 80.0  # (70 + 90) / 2
+    assert res5.score_std == 10.0
+    assert not calls_file.exists()
+
+
+async def test_judge_candidate_legacy_v1_cache_compatibility(tmp_path: Path):
+    out_dir = tmp_path / "output"
+    ev = _sample_eval()
+    model_spec = ModelSpec(slug="m1", model="prov/m1")
+    meta_dir = out_dir / model_spec.slug / ev.slug / ".fair-eval"
+    meta_dir.mkdir(parents=True)
+    (out_dir / model_spec.slug / ev.slug / "index.html").write_text("<h1>Hi</h1>", encoding="utf-8")
+    (meta_dir / "verify.json").write_text(_sample_verify().model_dump_json(), encoding="utf-8")
+    (meta_dir / "judge.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "judge_model": "prov/judge",
+                "judge_thinking": "high",
+                "candidate_id": "Candidate-old1",
+                "judged_at": "2026-12-14T21:05:00+08:00",
+                "judge_cost_usd": 0.05,
+                "skipped": False,
+                "skip_reason": None,
+                "scores": [
+                    {"criterion_id": "comp", "weight": 40, "score": 8.0, "evidence": "good"},
+                    {"criterion_id": "fun", "weight": 60, "score": 9.0, "evidence": "great"},
+                ],
+                "weighted_total": 86.0,
+                "strengths": ["clean"],
+                "weaknesses": [],
+                "overall_comment": "v1 comment",
+                "error": None,
+                "sandbox_backend": "seatbelt",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Matching single judge hits legacy v1 cache without invoking omp or overwriting judge.json
+    res, skipped = await judge_candidate(
+        model_spec=model_spec,
+        eval_cfg=ev,
+        judge_cfg=JudgeConfig(model="prov/judge", thinking="high"),
+        output_dir=out_dir,
+        omp_bin="nonexistent-omp",
+        sandbox=NoopSandbox(),
+    )
+    assert skipped
+    assert res.weighted_total == 86.0
+    assert res.judge_count == 1
+    assert res.overall_comment == "v1 comment"
+    assert json.loads((meta_dir / "judge.json").read_text(encoding="utf-8"))["schema_version"] == 1

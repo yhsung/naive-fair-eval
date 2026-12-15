@@ -7,13 +7,14 @@ import logging
 import os
 import shutil
 import signal
+import statistics
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from fair_eval.config import (
     BenchmarkConfig,
@@ -22,6 +23,7 @@ from fair_eval.config import (
     ModelSpec,
     RubricItem,
     SandboxConfig,
+    resolve_judge_configs,
 )
 from fair_eval.io_utils import (
     atomic_write_json,
@@ -50,20 +52,47 @@ class CriterionScore(BaseModel):
     evidence: str
 
 
-class JudgeResult(BaseModel):
+class AggregatedCriterionScore(BaseModel):
+    criterion_id: str
+    weight: int
+    score: float
+    score_std: float = 0.0
+    score_spread: float = 0.0
+    evidence: str = ""
+
+
+class SingleJudgeResult(BaseModel):
     schema_version: int = 1
+    judge_slug: str
     judge_model: str
     judge_thinking: str | None = None
     candidate_id: str
     judged_at: str
     judge_cost_usd: float | None = None
-    skipped: bool = False
-    skip_reason: str | None = None
     scores: list[CriterionScore]
     weighted_total: float | None = None
     strengths: list[str]
     weaknesses: list[str]
     overall_comment: str
+    error: str | None = None
+    sandbox_backend: str | None = None
+
+
+class JudgeResult(BaseModel):
+    schema_version: int = 2
+    judged_at: str
+    judge_count: int
+    judges: list[SingleJudgeResult]
+    judge_cost_usd: float | None = None
+    skipped: bool = False
+    skip_reason: str | None = None
+    scores: list[AggregatedCriterionScore]
+    weighted_total: float | None = None
+    score_std: float | None = None
+    score_spread: float | None = None
+    strengths: list[str] = Field(default_factory=list)
+    weaknesses: list[str] = Field(default_factory=list)
+    overall_comment: str = ""
     error: str | None = None
     sandbox_backend: str | None = None
 
@@ -377,230 +406,495 @@ async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
         await asyncio.wait_for(proc.communicate(), timeout=5.0)
 
 
+def aggregate_judge_results(
+    single_results: Sequence[SingleJudgeResult],
+    rubric: Sequence[RubricItem],
+    *,
+    judged_at: str | None = None,
+    sandbox_backend: str | None = None,
+) -> JudgeResult:
+    """Aggregate M per-judge results into a single v2 JudgeResult (strict all-or-nothing)."""
+    results = list(single_results)
+    if not results:
+        raise ValueError("Cannot aggregate empty judge results")
+
+    ts = judged_at or _now_iso()
+    count = len(results)
+    costs = [r.judge_cost_usd for r in results if r.judge_cost_usd is not None]
+    total_cost = round(sum(costs), 6) if costs else None
+    resolved_backend = sandbox_backend or next(
+        (r.sandbox_backend for r in results if r.sandbox_backend is not None), None
+    )
+
+    failed = [r for r in results if r.error is not None or r.weighted_total is None]
+    if failed:
+        detail = "; ".join(
+            f"{r.judge_slug}: {r.error or 'missing score'}" for r in failed
+        )
+        return JudgeResult(
+            judged_at=ts,
+            judge_count=count,
+            judges=results,
+            judge_cost_usd=total_cost,
+            scores=[],
+            weighted_total=None,
+            score_std=None,
+            score_spread=None,
+            strengths=[],
+            weaknesses=[],
+            overall_comment=f"Judge panel incomplete ({count - len(failed)}/{count} succeeded).",
+            error=f"{len(failed)}/{count} judge(s) failed: {detail}",
+            sandbox_backend=resolved_backend,
+        )
+
+    totals = [float(r.weighted_total) for r in results if r.weighted_total is not None]
+    weighted_total = round(statistics.fmean(totals), 2)
+    score_std = round(statistics.pstdev(totals), 2) if count > 1 else 0.0
+    score_spread = round(max(totals) - min(totals), 2) if count > 1 else 0.0
+
+    score_maps = [{s.criterion_id: s for s in r.scores} for r in results]
+    agg_scores: list[AggregatedCriterionScore] = []
+    for item in rubric:
+        c_vals = [m[item.id].score for m in score_maps]
+        c_mean = round(statistics.fmean(c_vals), 2)
+        c_std = round(statistics.pstdev(c_vals), 2) if count > 1 else 0.0
+        c_spread = round(max(c_vals) - min(c_vals), 2) if count > 1 else 0.0
+        c_ev = score_maps[0][item.id].evidence if count == 1 else ""
+        agg_scores.append(
+            AggregatedCriterionScore(
+                criterion_id=item.id,
+                weight=item.weight,
+                score=c_mean,
+                score_std=c_std,
+                score_spread=c_spread,
+                evidence=c_ev,
+            )
+        )
+
+    if count == 1:
+        strengths = list(results[0].strengths)
+        weaknesses = list(results[0].weaknesses)
+        overall_comment = results[0].overall_comment
+    else:
+        strengths = []
+        weaknesses = []
+        overall_comment = ""
+
+    return JudgeResult(
+        judged_at=ts,
+        judge_count=count,
+        judges=results,
+        judge_cost_usd=total_cost,
+        scores=agg_scores,
+        weighted_total=weighted_total,
+        score_std=score_std,
+        score_spread=score_spread,
+        strengths=strengths,
+        weaknesses=weaknesses,
+        overall_comment=overall_comment,
+        error=None,
+        sandbox_backend=resolved_backend,
+    )
+
+
+def _load_cached_single_judge(
+    path: Path, verify_mtime: float, judge_cfg: JudgeConfig
+) -> SingleJudgeResult | None:
+    if not path.exists() or path.stat().st_mtime < verify_mtime:
+        return None
+    try:
+        cached = SingleJudgeResult.model_validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValidationError) as exc:
+        logger.warning("Ignoring corrupt cached %s: %s", path, exc)
+        return None
+    if (
+        cached.error is not None
+        or cached.weighted_total is None
+        or cached.judge_model != judge_cfg.model
+        or cached.judge_thinking != judge_cfg.thinking
+    ):
+        return None
+    return cached
+
+
+def _load_legacy_v1_judge_if_matching(
+    judge_json_path: Path,
+    verify_mtime: float,
+    judge_cfg: JudgeConfig,
+    rubric: Sequence[RubricItem],
+) -> JudgeResult | None:
+    if not judge_json_path.exists() or judge_json_path.stat().st_mtime < verify_mtime:
+        return None
+    try:
+        raw = json.loads(judge_json_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("schema_version", 1) != 1 or "judge_model" not in raw:
+        return None
+    if (
+        raw.get("skipped")
+        or raw.get("error") is not None
+        or raw.get("weighted_total") is None
+        or raw.get("judge_model") != judge_cfg.model
+        or raw.get("judge_thinking") != judge_cfg.thinking
+    ):
+        return None
+    try:
+        slug = judge_cfg.slug or "judge"
+        single = SingleJudgeResult(
+            judge_slug=slug,
+            judge_model=str(raw["judge_model"]),
+            judge_thinking=raw.get("judge_thinking"),
+            candidate_id=str(raw.get("candidate_id", "Candidate-v1")),
+            judged_at=str(raw.get("judged_at", _now_iso())),
+            judge_cost_usd=raw.get("judge_cost_usd"),
+            scores=[CriterionScore.model_validate(s) for s in raw.get("scores", [])],
+            weighted_total=float(raw["weighted_total"]),
+            strengths=[str(x) for x in raw.get("strengths", [])],
+            weaknesses=[str(x) for x in raw.get("weaknesses", [])],
+            overall_comment=str(raw.get("overall_comment", "")),
+            error=None,
+            sandbox_backend=raw.get("sandbox_backend"),
+        )
+        return aggregate_judge_results(
+            [single],
+            rubric,
+            judged_at=single.judged_at,
+            sandbox_backend=single.sandbox_backend,
+        )
+    except (KeyError, TypeError, ValidationError, ValueError):
+        return None
+
+
+def _judge_result_matches_configs(
+    existing: JudgeResult, judge_cfgs: Sequence[JudgeConfig]
+) -> bool:
+    actual = [(j.judge_slug, j.judge_model, j.judge_thinking) for j in existing.judges]
+    expected = [(j.slug, j.model, j.thinking) for j in judge_cfgs]
+    return (
+        existing.schema_version == 2
+        and existing.judge_count == len(judge_cfgs)
+        and actual == expected
+    )
+
+
+async def _run_single_judge(
+    *,
+    pair_dir: Path,
+    eval_cfg: EvalConfig,
+    verify_res: VerifyResult,
+    judge_cfg: JudgeConfig,
+    references_dir: Path,
+    omp_bin: str,
+    backend: SandboxBackend,
+    sandbox_cfg: SandboxConfig,
+    effective_deny: tuple[Path, ...],
+    weight_map: dict[str, int],
+    schema_obj: dict[str, Any],
+    single_json_path: Path,
+    semaphore: asyncio.Semaphore | None = None,
+) -> SingleJudgeResult:
+    judge_slug = judge_cfg.slug or "judge"
+    sem_ctx: contextlib.AbstractAsyncContextManager[Any] = (
+        semaphore if semaphore is not None else contextlib.nullcontext()
+    )
+    async with sem_ctx:
+        candidate_id = f"Candidate-{uuid.uuid4().hex[:8]}"
+        hard_timeout = parse_duration_seconds(judge_cfg.max_time) + 60.0
+        with sandbox_workspace("judge") as ws:
+            staging_dir = ws.work_dir
+            session_dir = ws.session_dir
+            schema_path = ws.run_root / "schema.json"
+            atomic_write_json(schema_path, schema_obj)
+
+            extra_r = validate_extra_paths(
+                sandbox_cfg.extra_read_paths,
+                deny_paths=effective_deny,
+                sandbox_parent=ws.sandbox_parent,
+            )
+            extra_w = validate_extra_paths(
+                sandbox_cfg.extra_write_paths,
+                deny_paths=effective_deny,
+                sandbox_parent=ws.sandbox_parent,
+            )
+            spec = SandboxSpec(
+                stage="judge",
+                sandbox_parent=ws.sandbox_parent,
+                run_root=ws.run_root,
+                work_dir=staging_dir,
+                work_writable=False,
+                session_dir=session_dir,
+                tmp_dir=ws.tmp_dir,
+                omp_bin=omp_bin,
+                deny_paths=effective_deny,
+                extra_read_paths=extra_r,
+                extra_write_paths=extra_w,
+                extra_ro_files=(schema_path,),
+            )
+
+            attached_images, prompt_text = stage_blind_bundle(
+                pair_dir=pair_dir,
+                eval_cfg=eval_cfg,
+                verify_result=verify_res,
+                references_dir=references_dir,
+                staging_dir=staging_dir,
+                candidate_id=candidate_id,
+            )
+
+            last_error: str | None = None
+            total_judge_cost: float | None = None
+            spawn_kwargs: dict[str, Any] = (
+                {"start_new_session": True} if os.name == "posix" else {}
+            )
+
+            for attempt in range(2):
+                attempt_session_dir = session_dir / f"attempt-{attempt}"
+                attempt_session_dir.mkdir(parents=True, exist_ok=True)
+                cmd = build_judge_command(
+                    omp_bin=omp_bin,
+                    judge_cfg=judge_cfg,
+                    schema_path=schema_path,
+                    staging_dir=staging_dir,
+                    session_dir=attempt_session_dir,
+                    attached_images=attached_images,
+                    prompt_text=prompt_text,
+                )
+                sandboxed = backend.prepare_command(cmd, spec)
+                proc = await asyncio.create_subprocess_exec(
+                    *sandboxed.argv,
+                    cwd=str(sandboxed.cwd),
+                    env=sandboxed.env,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    **spawn_kwargs,
+                )
+                try:
+                    stdout_b, stderr_b = await asyncio.wait_for(
+                        proc.communicate(), timeout=hard_timeout
+                    )
+                except TimeoutError:
+                    await _kill_process_group(proc)
+                    last_error = f"Judge timed out after {hard_timeout}s"
+                    continue
+                except BaseException:
+                    await _kill_process_group(proc)
+                    raise
+
+                stdout_text = stdout_b.decode("utf-8", errors="replace")
+                stderr_text = stderr_b.decode("utf-8", errors="replace")
+                _, attempt_cost = parse_omp_events(stdout_text)
+                if attempt_cost is not None:
+                    total_judge_cost = (total_judge_cost or 0.0) + attempt_cost
+
+                if proc.returncode != 0:
+                    last_error = (
+                        f"Judge exited with code {proc.returncode} (attempt {attempt + 1}): "
+                        f"{stderr_text.strip()[:300]}"
+                    )
+                    hint = format_eperm_hint(stderr_text, backend.name)
+                    if hint:
+                        last_error = f"{last_error}{hint}"
+                    continue
+
+                try:
+                    payload = extract_judge_payload(stdout_text, stdout_text)
+                    raw_scores = payload.get("scores", [])
+                    scores = [
+                        CriterionScore(
+                            criterion_id=s["criterion_id"],
+                            weight=weight_map[s["criterion_id"]],
+                            score=float(s["score"]),
+                            evidence=str(s["evidence"]),
+                        )
+                        for s in raw_scores
+                    ]
+                    weighted = compute_weighted_total(scores, eval_cfg.rubric)
+                    result = SingleJudgeResult(
+                        judge_slug=judge_slug,
+                        judge_model=judge_cfg.model,
+                        judge_thinking=judge_cfg.thinking,
+                        candidate_id=candidate_id,
+                        judged_at=_now_iso(),
+                        judge_cost_usd=total_judge_cost,
+                        scores=scores,
+                        weighted_total=weighted,
+                        strengths=[str(x) for x in payload.get("strengths", [])],
+                        weaknesses=[str(x) for x in payload.get("weaknesses", [])],
+                        overall_comment=str(payload.get("overall_comment", "")),
+                        error=None,
+                        sandbox_backend=backend.name,
+                    )
+                    atomic_write_json(single_json_path, result.model_dump())
+                    return result
+                except (KeyError, TypeError, ValidationError, ValueError) as exc:
+                    last_error = f"Judge payload parse/validation error: {exc}"
+
+            failed_result = SingleJudgeResult(
+                judge_slug=judge_slug,
+                judge_model=judge_cfg.model,
+                judge_thinking=judge_cfg.thinking,
+                candidate_id=candidate_id,
+                judged_at=_now_iso(),
+                judge_cost_usd=total_judge_cost,
+                scores=[],
+                weighted_total=None,
+                strengths=[],
+                weaknesses=[],
+                overall_comment="Judge evaluation failed after retry.",
+                error=last_error or "Unknown judge error",
+                sandbox_backend=backend.name,
+            )
+            atomic_write_json(single_json_path, failed_result.model_dump())
+            return failed_result
+
+
 async def judge_candidate(
     model_spec: ModelSpec,
     eval_cfg: EvalConfig,
-    judge_cfg: JudgeConfig,
+    judge_cfg: JudgeConfig | Sequence[JudgeConfig],
     output_dir: Path,
     omp_bin: str = "omp",
     force: bool = False,
     references_root: Path | None = None,
     *,
+    semaphore: asyncio.Semaphore | None = None,
     sandbox: SandboxBackend | None = None,
     sandbox_cfg: SandboxConfig | None = None,
     deny_paths: Sequence[Path] = (),
 ) -> tuple[JudgeResult, bool]:
-    """Run blind multimodal Judge evaluation for a single `(model, eval)` candidate pair."""
+    """Run blind multimodal Judge panel evaluation for a single `(model, eval)` pair."""
+    raw_judges = [judge_cfg] if isinstance(judge_cfg, JudgeConfig) else list(judge_cfg)
+    judge_cfgs = resolve_judge_configs(raw_judges)
+
     pair_dir = ensure_within_dir(output_dir / model_spec.slug / eval_cfg.slug, output_dir)
     meta_dir = pair_dir / ".fair-eval"
     verify_json_path = meta_dir / "verify.json"
     judge_json_path = meta_dir / "judge.json"
+    judges_dir = meta_dir / "judges"
 
     if not verify_json_path.exists():
         return (
             JudgeResult(
-                judge_model=judge_cfg.model,
-                judge_thinking=judge_cfg.thinking,
-                candidate_id="N/A",
                 judged_at=_now_iso(),
+                judge_count=len(judge_cfgs),
+                judges=[],
                 skipped=True,
                 skip_reason="verify.json missing",
                 scores=[],
                 weighted_total=None,
-                strengths=[],
-                weaknesses=[],
                 overall_comment="Skipped because verification did not run.",
             ),
             True,
         )
 
-    if (
-        not force
-        and judge_json_path.exists()
-        and judge_json_path.stat().st_mtime >= verify_json_path.stat().st_mtime
-    ):
-        try:
-            existing = JudgeResult.model_validate_json(judge_json_path.read_text(encoding="utf-8"))
-            if existing.error is None:
-                return existing, True
-        except (OSError, UnicodeDecodeError, ValidationError) as exc:
-            logger.warning("Ignoring corrupt cached %s: %s", judge_json_path, exc)
+    verify_mtime = verify_json_path.stat().st_mtime
+    if not force and len(judge_cfgs) == 1:
+        only_cfg = judge_cfgs[0]
+        only_single_path = judges_dir / f"{only_cfg.slug}.json"
+        if not only_single_path.exists():
+            legacy_v1 = _load_legacy_v1_judge_if_matching(
+                judge_json_path, verify_mtime, only_cfg, eval_cfg.rubric
+            )
+            if legacy_v1 is not None:
+                return legacy_v1, True
 
     verify_res = VerifyResult.model_validate_json(verify_json_path.read_text(encoding="utf-8"))
     if verify_res.skipped or verify_res.found_html_count == 0:
         skipped_res = JudgeResult(
-            judge_model=judge_cfg.model,
-            judge_thinking=judge_cfg.thinking,
-            candidate_id=f"Candidate-{uuid.uuid4().hex[:8]}",
             judged_at=_now_iso(),
+            judge_count=len(judge_cfgs),
+            judges=[],
             skipped=True,
             skip_reason=verify_res.skip_reason or "No HTML artifacts to judge",
             scores=[],
             weighted_total=0.0,
-            strengths=[],
+            score_std=0.0,
+            score_spread=0.0,
             weaknesses=["No HTML artifacts produced"],
             overall_comment="Candidate produced no verifiable HTML output.",
         )
         atomic_write_json(judge_json_path, skipped_res.model_dump())
         return skipped_res, False
 
-    cfg = sandbox_cfg if sandbox_cfg is not None else SandboxConfig()
-    backend = sandbox if sandbox is not None else resolve_sandbox_backend(cfg)
-    backend.check_available()
-
-    candidate_id = f"Candidate-{uuid.uuid4().hex[:8]}"
-    ref_base = references_root if references_root is not None else output_dir
-    references_dir = ensure_within_dir(ref_base / "_references" / eval_cfg.slug, ref_base)
-    schema_obj = build_judge_schema(eval_cfg)
-    weight_map = {r.id: r.weight for r in eval_cfg.rubric}
-    hard_timeout = parse_duration_seconds(judge_cfg.max_time) + 60.0
-    effective_deny: tuple[Path, ...] = tuple(
-        dict.fromkeys(
-            [*(Path(p) for p in deny_paths), output_dir.resolve(), ref_base.resolve()]
+    results_by_slug: dict[str, SingleJudgeResult] = {}
+    missing_cfgs: list[JudgeConfig] = []
+    for j_cfg in judge_cfgs:
+        slug = j_cfg.slug or "judge"
+        single_path = judges_dir / f"{slug}.json"
+        cached_single = (
+            None if force else _load_cached_single_judge(single_path, verify_mtime, j_cfg)
         )
-    )
+        if cached_single is not None:
+            results_by_slug[slug] = cached_single
+        else:
+            missing_cfgs.append(j_cfg)
 
-    with sandbox_workspace("judge") as ws:
-        staging_dir = ws.work_dir
-        session_dir = ws.session_dir
-        schema_path = ws.run_root / "schema.json"
-        atomic_write_json(schema_path, schema_obj)
+    any_ran = bool(missing_cfgs)
+    if missing_cfgs:
+        cfg = sandbox_cfg if sandbox_cfg is not None else SandboxConfig()
+        backend = sandbox if sandbox is not None else resolve_sandbox_backend(cfg)
+        backend.check_available()
 
-        extra_r = validate_extra_paths(
-            cfg.extra_read_paths,
-            deny_paths=effective_deny,
-            sandbox_parent=ws.sandbox_parent,
-        )
-        extra_w = validate_extra_paths(
-            cfg.extra_write_paths,
-            deny_paths=effective_deny,
-            sandbox_parent=ws.sandbox_parent,
-        )
-        spec = SandboxSpec(
-            stage="judge",
-            sandbox_parent=ws.sandbox_parent,
-            run_root=ws.run_root,
-            work_dir=staging_dir,
-            work_writable=False,
-            session_dir=session_dir,
-            tmp_dir=ws.tmp_dir,
-            omp_bin=omp_bin,
-            deny_paths=effective_deny,
-            extra_read_paths=extra_r,
-            extra_write_paths=extra_w,
-            extra_ro_files=(schema_path,),
-        )
-
-        attached_images, prompt_text = stage_blind_bundle(
-            pair_dir=pair_dir,
-            eval_cfg=eval_cfg,
-            verify_result=verify_res,
-            references_dir=references_dir,
-            staging_dir=staging_dir,
-            candidate_id=candidate_id,
-        )
-
-        last_error: str | None = None
-        total_judge_cost: float | None = None
-        spawn_kwargs: dict[str, Any] = {"start_new_session": True} if os.name == "posix" else {}
-
-        for attempt in range(2):
-            attempt_session_dir = session_dir / f"attempt-{attempt}"
-            attempt_session_dir.mkdir(parents=True, exist_ok=True)
-            cmd = build_judge_command(
-                omp_bin=omp_bin,
-                judge_cfg=judge_cfg,
-                schema_path=schema_path,
-                staging_dir=staging_dir,
-                session_dir=attempt_session_dir,
-                attached_images=attached_images,
-                prompt_text=prompt_text,
+        ref_base = references_root if references_root is not None else output_dir
+        references_dir = ensure_within_dir(ref_base / "_references" / eval_cfg.slug, ref_base)
+        schema_obj = build_judge_schema(eval_cfg)
+        weight_map = {r.id: r.weight for r in eval_cfg.rubric}
+        effective_deny: tuple[Path, ...] = tuple(
+            dict.fromkeys(
+                [*(Path(p) for p in deny_paths), output_dir.resolve(), ref_base.resolve()]
             )
-            sandboxed = backend.prepare_command(cmd, spec)
-            proc = await asyncio.create_subprocess_exec(
-                *sandboxed.argv,
-                cwd=str(sandboxed.cwd),
-                env=sandboxed.env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **spawn_kwargs,
-            )
-            try:
-                stdout_b, stderr_b = await asyncio.wait_for(
-                    proc.communicate(), timeout=hard_timeout
-                )
-            except TimeoutError:
-                await _kill_process_group(proc)
-                last_error = f"Judge timed out after {hard_timeout}s"
-                continue
-            except BaseException:
-                await _kill_process_group(proc)
-                raise
-
-            stdout_text = stdout_b.decode("utf-8", errors="replace")
-            stderr_text = stderr_b.decode("utf-8", errors="replace")
-            _, attempt_cost = parse_omp_events(stdout_text)
-            if attempt_cost is not None:
-                total_judge_cost = (total_judge_cost or 0.0) + attempt_cost
-
-            if proc.returncode != 0:
-                last_error = (
-                    f"Judge exited with code {proc.returncode} (attempt {attempt + 1}): "
-                    f"{stderr_text.strip()[:300]}"
-                )
-                hint = format_eperm_hint(stderr_text, backend.name)
-                if hint:
-                    last_error = f"{last_error}{hint}"
-                continue
-
-            try:
-                payload = extract_judge_payload(stdout_text, stdout_text)
-                raw_scores = payload.get("scores", [])
-                scores = [
-                    CriterionScore(
-                        criterion_id=s["criterion_id"],
-                        weight=weight_map[s["criterion_id"]],
-                        score=float(s["score"]),
-                        evidence=str(s["evidence"]),
-                    )
-                    for s in raw_scores
-                ]
-                weighted = compute_weighted_total(scores, eval_cfg.rubric)
-                result = JudgeResult(
-                    judge_model=judge_cfg.model,
-                    judge_thinking=judge_cfg.thinking,
-                    candidate_id=candidate_id,
-                    judged_at=_now_iso(),
-                    judge_cost_usd=total_judge_cost,
-                    scores=scores,
-                    weighted_total=weighted,
-                    strengths=[str(x) for x in payload.get("strengths", [])],
-                    weaknesses=[str(x) for x in payload.get("weaknesses", [])],
-                    overall_comment=str(payload.get("overall_comment", "")),
-                    error=None,
-                    sandbox_backend=backend.name,
-                )
-                atomic_write_json(judge_json_path, result.model_dump())
-                return result, False
-            except (KeyError, TypeError, ValidationError, ValueError) as exc:
-                last_error = f"Judge payload parse/validation error: {exc}"
-
-        failed_result = JudgeResult(
-            judge_model=judge_cfg.model,
-            judge_thinking=judge_cfg.thinking,
-            candidate_id=candidate_id,
-            judged_at=_now_iso(),
-            judge_cost_usd=total_judge_cost,
-            scores=[],
-            weighted_total=None,
-            strengths=[],
-            weaknesses=[],
-            overall_comment="Judge evaluation failed after retry.",
-            error=last_error or "Unknown judge error",
-            sandbox_backend=backend.name,
         )
-        atomic_write_json(judge_json_path, failed_result.model_dump())
-        return failed_result, False
+
+        judges_dir.mkdir(parents=True, exist_ok=True)
+        new_results = await asyncio.gather(
+            *[
+                _run_single_judge(
+                    pair_dir=pair_dir,
+                    eval_cfg=eval_cfg,
+                    verify_res=verify_res,
+                    judge_cfg=j_cfg,
+                    references_dir=references_dir,
+                    omp_bin=omp_bin,
+                    backend=backend,
+                    sandbox_cfg=cfg,
+                    effective_deny=effective_deny,
+                    weight_map=weight_map,
+                    schema_obj=schema_obj,
+                    single_json_path=judges_dir / f"{j_cfg.slug}.json",
+                    semaphore=semaphore,
+                )
+                for j_cfg in missing_cfgs
+            ]
+        )
+        for j_cfg, single_res in zip(missing_cfgs, new_results, strict=True):
+            results_by_slug[j_cfg.slug or "judge"] = single_res
+
+    ordered_results = [results_by_slug[j_cfg.slug or "judge"] for j_cfg in judge_cfgs]
+
+    if (
+        not force
+        and not any_ran
+        and judge_json_path.exists()
+        and judge_json_path.stat().st_mtime >= verify_mtime
+    ):
+        try:
+            existing_agg = JudgeResult.model_validate_json(
+                judge_json_path.read_text(encoding="utf-8")
+            )
+            if (
+                existing_agg.error is None
+                and not existing_agg.skipped
+                and _judge_result_matches_configs(existing_agg, judge_cfgs)
+            ):
+                return existing_agg, True
+        except (OSError, UnicodeDecodeError, ValidationError) as exc:
+            logger.warning("Ignoring corrupt cached %s: %s", judge_json_path, exc)
+
+    aggregated = aggregate_judge_results(ordered_results, eval_cfg.rubric)
+    atomic_write_json(judge_json_path, aggregated.model_dump())
+    return aggregated, False
 
 
 async def judge_matrix(
@@ -616,18 +910,19 @@ async def judge_matrix(
     sandbox_cfg: SandboxConfig | None = None,
     deny_paths: Sequence[Path] = (),
 ) -> list[tuple[str, str, JudgeResult, bool]]:
-    """Judge all selected `(model, eval)` pairs sequentially."""
+    """Judge all selected `(model, eval)` pairs."""
     cfg = sandbox_cfg if sandbox_cfg is not None else config.sandbox
     backend = sandbox if sandbox is not None else resolve_sandbox_backend(cfg)
     backend.check_available()
 
+    judge_cfgs = config.effective_judges
     results: list[tuple[str, str, JudgeResult, bool]] = []
     for m in models:
         for ev in evals:
             res, skipped = await judge_candidate(
                 model_spec=m,
                 eval_cfg=ev,
-                judge_cfg=config.judge,
+                judge_cfg=judge_cfgs,
                 output_dir=output_dir,
                 omp_bin=omp_bin,
                 force=force,
