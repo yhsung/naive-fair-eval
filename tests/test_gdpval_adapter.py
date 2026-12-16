@@ -359,3 +359,150 @@ sys.exit(0)
     assert suite_run_2.suite_run["error_count"] == 0
     assert suite_run_2.cost_usd == pytest.approx(0.20)
     assert os.path.exists(trial_dir / "m1" / "gdpval" / ".fair-eval" / "run.json")
+
+
+@pytest.mark.parametrize("bad_task_id", ["..", ".", "", "a/b", "a\\b"])
+def test_unsafe_task_id_rejected(tmp_path: Path, bad_task_id: str):
+    from pydantic import ValidationError
+
+    from fair_eval.adapters.gdpval import GdpvalRubricItem, GdpvalTask, load_or_build_manifest
+
+    with pytest.raises(ValidationError, match="task_id"):
+        GdpvalTask(
+            task_id=bad_task_id,
+            sector="Manufacturing",
+            occupation="Managers",
+            prompt="Write memo.",
+            rubric_items=[GdpvalRubricItem(item_id="r1", score=1.0, criterion="Good")],
+            rubric_hash="a" * 64,
+        )
+
+    snap_dir = tmp_path / f"snap-{abs(hash(bad_task_id))}"
+    (snap_dir / "data").mkdir(parents=True)
+    table = pa.Table.from_pylist(
+        [
+            {
+                "task_id": bad_task_id,
+                "sector": "Manufacturing",
+                "occupation": "Managers",
+                "prompt": "Write memo.",
+                "reference_files": [],
+                "deliverable_files": [],
+                "rubric_pretty": "[+1] Good",
+                "rubric_json": json.dumps(
+                    [{"rubric_item_id": "r1", "score": 1, "criterion": "Good"}]
+                ),
+            }
+        ]
+    )
+    pq.write_table(table, snap_dir / "data" / "train.parquet")
+    eval_cfg = EvalConfig(kind="gdpval", slug="gdpval", title="GDPval", tools=["read"])
+    with pytest.raises(ValidationError, match="task_id"):
+        load_or_build_manifest(eval_cfg, tmp_path / "out", download_fn=lambda **_: str(snap_dir))
+
+
+async def test_prepare_inputs_cache_invalidation_and_missing_ref_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from fair_eval.adapters.gdpval import GdpvalAdapter
+
+    snap_1 = _create_mock_hf_snapshot(tmp_path / "snapshots" / "sha-1111")
+    # Add a missing reference file entry to test warning emission
+    table_path = snap_1 / "data" / "train-00000-of-00001.parquet"
+    rows = pq.read_table(table_path).to_pylist()
+    rows[0]["reference_files"].append("reference_files/t1/missing.csv")
+    pq.write_table(pa.Table.from_pylist(rows), table_path)
+
+    evals_dir = tmp_path / "evals" / "gdpval"
+    evals_dir.mkdir(parents=True)
+    eval_cfg = EvalConfig(
+        kind="gdpval",
+        slug="gdpval",
+        title="GDPval",
+        tools=["read"],
+        gdpval=GdpvalConfig(
+            default_subset="full",
+            include_gold_deliverables=False,
+            candidate_venv_dir=str(tmp_path / "cand-venv"),
+        ),
+        eval_dir=evals_dir,
+    )
+    venv_dir = tmp_path / "cand-venv"
+    (venv_dir / "bin").mkdir(parents=True)
+    (venv_dir / "bin" / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    (venv_dir / ".fair-eval-venv.json").write_text(
+        json.dumps(
+            {
+                "packages": [
+                    "openpyxl",
+                    "python-docx",
+                    "python-pptx",
+                    "pypdf",
+                    "reportlab",
+                    "pandas",
+                    "matplotlib",
+                    "pillow",
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = BenchmarkConfig(
+        judge=JudgeConfig(model="mock/judge"),
+        models=[ModelSpec(slug="m1", model="mock/m1")],
+    )
+    ref_root = tmp_path / "output"
+    prep_ctx = AdapterContext(
+        config=cfg,
+        output_dir=ref_root,
+        references_root=ref_root,
+        evals_dir=tmp_path / "evals",
+    )
+
+    current_snap = snap_1
+    monkeypatch.setattr(
+        "fair_eval.adapters.gdpval._snapshot_download",
+        lambda **kwargs: str(current_snap),
+    )
+
+    adapter = GdpvalAdapter()
+    prep1 = await adapter.prepare(eval_cfg, prep_ctx)
+    assert any("missing reference file" in w and "missing.csv" in w for w in prep1.warnings)
+
+    inputs_dir = ref_root / "_references" / "gdpval" / "task-fin-001" / "inputs"
+    inputs_meta_path = inputs_dir / "meta.json"
+    assert inputs_meta_path.exists()
+    meta1 = json.loads(inputs_meta_path.read_text(encoding="utf-8"))
+    assert meta1["commit_sha"] == "sha-1111"
+    assert meta1["extracted_files"] == ["reference_files__t1__input.xlsx.extracted.md"]
+    for rel in meta1["extracted_files"]:
+        assert (inputs_dir / rel).is_file()
+
+    # Cache hit preserves inputs_dir without rebuilding
+    sentinel = inputs_dir / "sentinel.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+    await adapter.prepare(eval_cfg, prep_ctx)
+    assert sentinel.exists()
+
+    # Missing meta.json (interrupted prepare) invalidates cache without --force
+    inputs_meta_path.unlink()
+    await adapter.prepare(eval_cfg, prep_ctx)
+    assert not sentinel.exists()
+    assert inputs_meta_path.exists()
+
+    # commit_sha change invalidates inputs/ cache without --force
+    snap_2 = _create_mock_hf_snapshot(tmp_path / "snapshots" / "sha-2222")
+    current_snap = snap_2
+    # Simulate updated manifest pointing to new commit_sha (e.g., revision rebuild)
+    manifest_path = ref_root / "_datasets" / "gdpval" / "manifest.json"
+    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_data["commit_sha"] = "sha-2222"
+    manifest_data["snapshot_dir"] = str(snap_2.resolve())
+    manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
+
+    sentinel.write_text("stale", encoding="utf-8")
+    await adapter.prepare(eval_cfg, prep_ctx)
+    assert not sentinel.exists()
+    meta2 = json.loads(inputs_meta_path.read_text(encoding="utf-8"))
+    assert meta2["commit_sha"] == "sha-2222"

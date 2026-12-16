@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -18,7 +19,7 @@ from typing import Any, Literal
 import pyarrow.parquet as pq
 import yaml
 from huggingface_hub import snapshot_download
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from fair_eval.adapters.base import AdapterContext, PrepareSummary, TaskFilter
 from fair_eval.config import (
@@ -71,6 +72,9 @@ CANDIDATE_VENV_PACKAGES: tuple[str, ...] = (
 )
 
 
+_SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
 class GdpvalRubricItem(BaseModel):
     item_id: str
     score: float
@@ -88,6 +92,16 @@ class GdpvalTask(BaseModel):
     rubric_pretty: str = ""
     rubric_hash: str
 
+    @field_validator("task_id")
+    @classmethod
+    def _validate_task_id(cls, v: str) -> str:
+        tid = v.strip()
+        if not tid or tid in {".", ".."} or not _SAFE_TASK_ID_RE.fullmatch(tid):
+            raise ValueError(
+                f"Unsafe task_id {v!r}; must be a non-empty single path segment matching [A-Za-z0-9._-]+"
+            )
+        return tid
+
 
 class GdpvalManifest(BaseModel):
     schema_version: int = 1
@@ -96,6 +110,12 @@ class GdpvalManifest(BaseModel):
     commit_sha: str
     snapshot_dir: str
     tasks: list[GdpvalTask]
+
+
+class InputsRefMeta(BaseModel):
+    task_id: str
+    commit_sha: str
+    extracted_files: list[str] = Field(default_factory=list)
 
 
 class GoldRefMeta(BaseModel):
@@ -638,28 +658,60 @@ class GdpvalAdapter:
             meta_path = gold_dir / "meta.json"
 
             # Input reference text index for Judge on-demand read
-            if ctx.force or not inputs_dir.exists():
+            inputs_meta_path = inputs_dir / "meta.json"
+            inputs_cache_valid = False
+            if not ctx.force and inputs_meta_path.exists():
+                try:
+                    cached_inputs = InputsRefMeta.model_validate_json(
+                        inputs_meta_path.read_text(encoding="utf-8")
+                    )
+                    if (
+                        cached_inputs.task_id == task.task_id
+                        and cached_inputs.commit_sha == manifest.commit_sha
+                        and all(
+                            ensure_within_dir(inputs_dir / p, inputs_dir).exists()
+                            for p in cached_inputs.extracted_files
+                        )
+                    ):
+                        inputs_cache_valid = True
+                except (OSError, UnicodeDecodeError, ValidationError, ValueError):
+                    inputs_cache_valid = False
+
+            if not inputs_cache_valid:
                 if inputs_dir.exists():
                     shutil.rmtree(inputs_dir)
                 inputs_dir.mkdir(parents=True, exist_ok=True)
+                inputs_extracted_list: list[str] = []
                 with tempfile.TemporaryDirectory(prefix="fair-eval-gdp-in-") as tmp_in:
                     in_renders_tmp = Path(tmp_in) / "renders"
                     for rel_str in task.reference_files:
                         src = ensure_within_dir(snapshot_root / rel_str, snapshot_root)
-                        if src.is_file():
-                            await inspect_file(
-                                src,
-                                Path(rel_str),
-                                True,
-                                inputs_dir,
-                                in_renders_tmp,
-                                extracted_rel_prefix="inputs",
-                                renders_rel_prefix="renders",
-                                max_rendered_pages=gdp_cfg.max_rendered_pages_per_file,
-                                render_visuals=False,
-                                soffice_bin=soffice_bin,
-                                soffice_semaphore=soffice_sem,
-                            )
+                        if not src.is_file():
+                            warnings.append(f"{task.task_id}: missing reference file {rel_str}")
+                            continue
+                        f_res, _ = await inspect_file(
+                            src,
+                            Path(rel_str),
+                            True,
+                            inputs_dir,
+                            in_renders_tmp,
+                            extracted_rel_prefix="inputs",
+                            renders_rel_prefix="renders",
+                            max_rendered_pages=gdp_cfg.max_rendered_pages_per_file,
+                            render_visuals=False,
+                            soffice_bin=soffice_bin,
+                            soffice_semaphore=soffice_sem,
+                        )
+                        if f_res.extracted_rel_path:
+                            inputs_extracted_list.append(Path(f_res.extracted_rel_path).name)
+                atomic_write_json(
+                    inputs_meta_path,
+                    InputsRefMeta(
+                        task_id=task.task_id,
+                        commit_sha=manifest.commit_sha,
+                        extracted_files=inputs_extracted_list,
+                    ).model_dump(),
+                )
 
             if not gdp_cfg.include_gold_deliverables:
                 continue
