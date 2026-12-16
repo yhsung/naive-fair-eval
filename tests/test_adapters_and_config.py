@@ -106,3 +106,165 @@ rubric:
         GdpvalConfig(max_rendered_pages_per_file=0)
     with pytest.raises(ValidationError):
         GdpvalConfig(default_subset="../bad")
+
+
+async def test_adapter_registry_and_omp_html_delegation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from fair_eval.adapters import AdapterContext, TaskFilter, get_adapter, list_adapters
+    from fair_eval.config import BenchmarkConfig, JudgeConfig, ModelSpec, RubricItem
+
+    assert TaskFilter().is_empty is True
+    assert TaskFilter(subset="full").is_empty is False
+    assert "omp_html" in list_adapters()
+
+    adapter = get_adapter("omp_html")
+    assert adapter.kind == "omp_html"
+
+    with pytest.raises(ValueError, match="Unknown eval adapter kind"):
+        get_adapter("does-not-exist")
+
+    cfg = BenchmarkConfig(
+        judge=JudgeConfig(model="mock/judge"),
+        models=[ModelSpec(slug="m1", model="mock/m1")],
+    )
+    ev = EvalConfig(
+        slug="demo",
+        title="Demo",
+        tools=["read", "write"],
+        rubric=[RubricItem(id="q", name="Q", weight=100, description="d")],
+        prompt="Build demo",
+    )
+    ctx = AdapterContext(
+        config=cfg,
+        output_dir=tmp_path / "output",
+        references_root=tmp_path / "output",
+        force=True,
+    )
+
+    called: dict[str, object] = {}
+
+    async def _fake_prepare_all(evals, output_dir, force=False):
+        called["prepare"] = ([e.slug for e in evals], output_dir, force)
+        return {}
+
+    async def _fake_verify_matrix(models, evals, output_dir, force=False):
+        called["verify"] = ([m.slug for m in models], [e.slug for e in evals], output_dir, force)
+        return []
+
+    monkeypatch.setattr("fair_eval.adapters.omp_html.prepare_all", _fake_prepare_all)
+    monkeypatch.setattr("fair_eval.adapters.omp_html.verify_matrix", _fake_verify_matrix)
+
+    prep_summary = await adapter.prepare(ev, ctx)
+    assert prep_summary.eval_slug == "demo"
+    assert prep_summary.item_count == 0
+    assert called["prepare"] == (["demo"], tmp_path / "output", True)
+
+    verify_res = await adapter.verify_matrix([ev], [cfg.models[0]], ctx)
+    assert verify_res == []
+    assert called["verify"] == (["m1"], ["demo"], tmp_path / "output", True)
+
+
+async def test_check_playwright_chromium_pf1_hook_and_run_judge_delegation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+
+    import fair_eval.cli
+    from fair_eval.adapters import AdapterContext, get_adapter
+    from fair_eval.adapters.omp_html import check_playwright_chromium
+    from fair_eval.config import BenchmarkConfig, JudgeConfig, ModelSpec, RubricItem
+
+    class _FakePlaywrightCtx:
+        def __init__(self, exe_path: str) -> None:
+            self._exe_path = exe_path
+
+        def __enter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(executable_path=self._exe_path))
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    # PF-1: check_playwright_chromium honors monkeypatches on fair_eval.cli.sync_playwright
+    monkeypatch.setattr(fair_eval.cli, "sync_playwright", lambda: _FakePlaywrightCtx(""))
+    with pytest.raises(RuntimeError, match="playwright install chromium"):
+        check_playwright_chromium()
+
+    existing_exe = tmp_path / "chromium"
+    existing_exe.write_text("bin", encoding="utf-8")
+    monkeypatch.setattr(
+        fair_eval.cli, "sync_playwright", lambda: _FakePlaywrightCtx(str(existing_exe))
+    )
+    check_playwright_chromium()
+
+    adapter = get_adapter("omp_html")
+    cfg = BenchmarkConfig(
+        judge=JudgeConfig(model="mock/judge"),
+        models=[ModelSpec(slug="m1", model="mock/m1")],
+    )
+    ev = EvalConfig(
+        slug="demo",
+        title="Demo",
+        tools=["read", "write"],
+        rubric=[RubricItem(id="q", name="Q", weight=100, description="d")],
+        prompt="Build demo",
+    )
+    ctx = AdapterContext(
+        config=cfg,
+        output_dir=tmp_path / "output",
+        references_root=tmp_path / "refs",
+        trial_id="001",
+        omp_bin="/mock/omp",
+        concurrency=2,
+        force=True,
+    )
+
+    assert adapter.validate(ev, ctx) == []
+
+    called: dict[str, object] = {}
+
+    async def _fake_run_matrix(**kwargs):
+        called["run"] = kwargs
+        return []
+
+    async def _fake_judge_matrix(**kwargs):
+        called["judge"] = kwargs
+        return []
+
+    monkeypatch.setattr("fair_eval.adapters.omp_html.run_matrix", _fake_run_matrix)
+    monkeypatch.setattr("fair_eval.adapters.omp_html.judge_matrix", _fake_judge_matrix)
+
+    assert await adapter.run_matrix([ev], [cfg.models[0]], ctx) == []
+    assert called["run"]["output_dir"] == tmp_path / "output"
+    assert called["run"]["trial_id"] == "001"
+    assert called["run"]["omp_bin"] == "/mock/omp"
+    assert called["run"]["concurrency"] == 2
+    assert called["run"]["force"] is True
+    assert [e.slug for e in called["run"]["evals"]] == ["demo"]
+    assert [m.slug for m in called["run"]["models"]] == ["m1"]
+
+    assert await adapter.judge_matrix([ev], [cfg.models[0]], ctx) == []
+    assert called["judge"]["output_dir"] == tmp_path / "output"
+    assert called["judge"]["references_root"] == tmp_path / "refs"
+    assert called["judge"]["omp_bin"] == "/mock/omp"
+    assert called["judge"]["concurrency"] == 2
+    assert called["judge"]["force"] is True
+    assert [e.slug for e in called["judge"]["evals"]] == ["demo"]
+    assert [m.slug for m in called["judge"]["models"]] == ["m1"]
+
+    # Both omp_html.<fn> and cli.<fn> monkeypatches are honored when fair_eval.cli is imported
+    async def _fake_cli_prepare(evals, output_dir, force=False):
+        called["cli_prepare"] = ([e.slug for e in evals], output_dir, force)
+        return {}
+
+    monkeypatch.setattr(fair_eval.cli, "prepare_all", _fake_cli_prepare)
+    await adapter.prepare(ev, ctx)
+    assert called["cli_prepare"] == (["demo"], tmp_path / "refs", True)
+
+    async def _fake_adapter_prepare(evals, output_dir, force=False):
+        called["adapter_prepare"] = ([e.slug for e in evals], output_dir, force)
+        return {}
+
+    monkeypatch.setattr("fair_eval.adapters.omp_html.prepare_all", _fake_adapter_prepare)
+    await adapter.prepare(ev, ctx)
+    assert called["adapter_prepare"] == (["demo"], tmp_path / "refs", True)
