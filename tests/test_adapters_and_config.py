@@ -268,3 +268,84 @@ async def test_check_playwright_chromium_pf1_hook_and_run_judge_delegation(
     monkeypatch.setattr("fair_eval.adapters.omp_html.prepare_all", _fake_adapter_prepare)
     await adapter.prepare(ev, ctx)
     assert called["adapter_prepare"] == (["demo"], tmp_path / "refs", True)
+
+
+def test_repo_gdpval_eval_and_stratified_18_subset():
+    import yaml
+
+    from fair_eval.config import load_eval_config
+
+    repo_root = Path(__file__).resolve().parents[1]
+    gdp_dir = repo_root / "evals" / "gdpval"
+    cfg = load_eval_config(gdp_dir)
+    assert cfg.kind == "gdpval"
+    assert cfg.gdpval is not None
+    assert cfg.gdpval.default_subset == "stratified-18"
+
+    subset_path = gdp_dir / "subsets" / "stratified-18.yaml"
+    assert subset_path.exists()
+    subset = yaml.safe_load(subset_path.read_text(encoding="utf-8"))
+    task_ids = subset["task_ids"]
+    assert len(task_ids) == 18
+    assert len(set(task_ids)) == 18
+
+
+def test_cli_warns_when_task_filter_used_with_omp_html_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from typer.testing import CliRunner
+
+    from fair_eval.cli import app
+
+    cfg_path = tmp_path / "models.yaml"
+    cfg_path.write_text(
+        """
+judge:
+  model: "mock/judge"
+models:
+  - slug: "m1"
+    model: "mock/m1"
+""",
+        encoding="utf-8",
+    )
+    evals_dir = tmp_path / "evals"
+    omp_dir = evals_dir / "mini"
+    omp_dir.mkdir(parents=True)
+    (omp_dir / "prompt.md").write_text("Build a demo", encoding="utf-8")
+    (omp_dir / "eval.yaml").write_text(
+        """
+slug: "mini"
+title: "Mini"
+tools: ["read", "write"]
+rubric:
+  - id: "q"
+    name: "Q"
+    weight: 100
+    description: "desc"
+""",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("fair_eval.cli.prepare_all", lambda *a, **kw: _async_return({}))
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "prepare",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--output-dir",
+            str(tmp_path / "output"),
+            "--subset",
+            "full",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "omp_html" in res.output
+    assert "Warning:" in res.output
+
+
+async def _async_return(val):
+    return val

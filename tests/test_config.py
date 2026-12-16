@@ -62,7 +62,7 @@ def test_load_repo_configs_and_evals():
 
     evals = load_all_evals(repo_root / "evals")
     slugs = {e.slug for e in evals}
-    assert slugs == {"arcade-games", "opencode-go-chart"}
+    assert slugs == {"arcade-games", "gdpval", "opencode-go-chart"}
 
     arcade = next(e for e in evals if e.slug == "arcade-games")
     assert sum(r.weight for r in arcade.rubric) == 100
@@ -73,6 +73,11 @@ def test_load_repo_configs_and_evals():
     assert sum(r.weight for r in chart.rubric) == 100
     assert "web_search" in chart.tools
     assert len(chart.reference_urls) == 2
+
+    gdp = next(e for e in evals if e.slug == "gdpval")
+    assert gdp.kind == "gdpval"
+    assert gdp.gdpval is not None
+    assert gdp.gdpval.default_subset == "stratified-18"
 
     sel_models, sel_evals = filter_matrix(cfg, evals, [cfg.models[0].slug], ["arcade-games"])
     assert [m.slug for m in sel_models] == [cfg.models[0].slug]

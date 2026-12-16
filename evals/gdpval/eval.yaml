@@ -1,0 +1,23 @@
+kind: "gdpval"
+slug: "gdpval"
+title: "GDPval-AA Real-World Knowledge Work"
+tools:
+  - read
+  - write
+  - edit
+  - bash
+  - glob
+  - grep
+  - find
+  - web_search
+max_time: "20m"
+max_cost: 3.0
+gdpval:
+  dataset_repo: "openai/gdpval"
+  revision: "main"
+  default_subset: "stratified-18"
+  include_gold_deliverables: true
+  max_rendered_pages_per_file: 6
+  candidate_image_cap: 8
+  gold_image_cap: 4
+  candidate_venv_dir: "~/Library/Caches/fair-eval/candidate-venv"

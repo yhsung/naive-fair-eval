@@ -1,0 +1,22 @@
+name: "stratified-18"
+description: "9大產業各精選 2 題（共 18 題），涵蓋試算表、文件、簡報與報告等多種交付型態"
+dataset_repo: "openai/gdpval"
+task_ids:
+  - "0ed38524-a4ad-405f-9dee-7b2252659aad"  # Finance and Insurance | Customer Service Representatives | [.pdf]
+  - "4520f882-715a-482d-8e87-1cb3cbdfe975"  # Finance and Insurance | Financial Managers | [.xlsx]
+  - "01d7e53e-0513-4109-a242-8ccaf442cd21"  # Government | Recreation Workers | [.docx]
+  - "a74ead3b-f67d-4b1c-9116-f6bb81b29d4f"  # Government | Child, Family, and School Social Workers | [.pptx]
+  - "0353ee0c-18b5-4ad3-88e8-e001d223e1d7"  # Health Care and Social Assistance | First-Line Supervisors of Office and Administrative Support Workers | [.pdf]
+  - "61b0946a-5c1c-4bf6-8607-84d7c7e0dfe0"  # Health Care and Social Assistance | Medical and Health Services Managers | [.docx]
+  - "a079d38f-c529-436a-beca-3e291f9e62a3"  # Information | Producers and Directors | [.xlsx]
+  - "3a4c347c-4aec-43c7-9a54-eb1f816ab1f9"  # Information | Editors | [.docx]
+  - "552b7dd0-96f4-437c-a749-0691e0e4b381"  # Manufacturing | Shipping, Receiving, and Inventory Clerks | [.pptx]
+  - "1752cb53-5983-46b6-92ee-58ac85a11283"  # Manufacturing | First-Line Supervisors of Production and Operating Workers | [.xlsx]
+  - "2ea2e5b5-257f-42e6-a7dc-93763f28b19d"  # Professional, Scientific, and Technical Services | Computer and Information Systems Managers | [.pptx]
+  - "43dc9778-450b-4b46-b77e-b6d82b202035"  # Professional, Scientific, and Technical Services | Accountants and Auditors | [.pdf]
+  - "0419f1c3-d669-45d0-81cd-f4d5923b06a5"  # Real Estate and Rental and Leasing | Property, Real Estate, and Community Association Managers | [.docx]
+  - "11593a50-734d-4449-b5b4-f8986a133fd8"  # Real Estate and Rental and Leasing | Real Estate Sales Agents | [.pdf]
+  - "f2986c1f-2bbf-4b83-bc93-624a9d617f45"  # Retail Trade | Pharmacists | [.xlsx]
+  - "4d61a19a-8438-4d4c-9fc2-cf167e36dcd6"  # Retail Trade | General and Operations Managers | [.pptx, .xlsx]
+  - "105f8ad0-8dd2-422f-9e88-2be5fbd2b215"  # Wholesale Trade | Sales Representatives, Wholesale and Manufacturing, Except Technical and Scientific Products | [.xlsx]
+  - "1137e2bb-bdf9-4876-b572-f29b7de5e595"  # Wholesale Trade | Order Clerks | [.docx, .xlsx]
