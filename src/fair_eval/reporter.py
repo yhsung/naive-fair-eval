@@ -117,6 +117,7 @@ def _collect_pair_artifacts(
         "overall_comment": (judge_data.get("overall_comment") or "") if judge_data else "",
         "html_links": html_links,
         "screenshots": screenshots,
+        "suite_summary": judge_data.get("suite_summary") if judge_data else None,
     }
     return entry, duration, cost, v_passed, j_score
 
@@ -269,6 +270,39 @@ def _build_markdown(
             spd_s,
         ]
         md_lines.append("| " + " | ".join(cols) + " |")
+
+    for ev in evals:
+        items = by_eval.get(ev.slug, [])
+        suite_entries = [it for it in items if isinstance(it.get("suite_summary"), dict)]
+        if not suite_entries:
+            continue
+        sectors = sorted(
+            {
+                sec
+                for it in suite_entries
+                for sec in (it["suite_summary"].get("by_sector") or {})
+            }
+        )
+        if not sectors:
+            continue
+        md_lines.extend(["", f"## Suite Breakdown: {ev.slug}", ""])
+        s_headers = ["Model", *sectors, "Zero-Deliv"]
+        md_lines.append("| " + " | ".join(s_headers) + " |")
+        md_lines.append("| " + " | ".join(["---"] * len(s_headers)) + " |")
+        for it in suite_entries:
+            ss = it["suite_summary"]
+            by_sec = ss.get("by_sector") or {}
+            cells = [it["model_slug"]]
+            for sec in sectors:
+                sec_info = by_sec.get(sec) or {}
+                m_sc = _as_float(sec_info.get("mean_score"))
+                comp = sec_info.get("completed_tasks", 0)
+                tot = sec_info.get("task_count", 0)
+                cells.append(
+                    f"{m_sc:.1f} ({comp}/{tot})" if m_sc is not None else f"N/A ({comp}/{tot})"
+                )
+            cells.append(str(ss.get("zero_deliverable_tasks", 0)))
+            md_lines.append("| " + " | ".join(cells) + " |")
 
     md_lines.extend(["", "## Failures & Anomalies", ""])
     anomalies: list[str] = []

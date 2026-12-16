@@ -73,6 +73,7 @@ Common subcommand options (pass after the subcommand, e.g., `fair-eval all --mod
 - `--omp-bin PATH` (default: `omp`; `validate`, `run`, `judge`, `all`)
 - `--concurrency N` (overrides `defaults.concurrency` / `defaults.judge_concurrency`; `run`, `judge`, `all`)
 - `--no-sandbox` (disables OS-level Seatbelt sandbox; `validate`, `run`, `judge`, `all`)
+- `--subset NAME`, `--tasks ID1,ID2`, `--sectors SEC1,SEC2` (suite task selection for `kind: "gdpval"`; `prepare`, `run`, `verify`, `judge`, `report`, `all`)
 
 ### Running Individual Stages
 
@@ -328,4 +329,39 @@ Valid `tools` entries are: `read`, `edit`, `write`, `bash`, `grep`, `glob`, `fin
 ```bash
 uv run pytest
 uv run ruff check src tests
+```
+
+---
+
+## 8. EvalAdapter & GDPval-AA Suite
+
+`fair-eval` dispatches evaluation stages (`validate`, `prepare`, `run`, `verify`, `judge`) through `EvalAdapter` keyed by `eval.yaml` `kind`:
+
+- `kind: "omp_html"` (default): single-task HTML/Playwright evaluations (`arcade-games`, `opencode-go-chart`).
+- `kind: "gdpval"`: multi-task knowledge-work suite (`evals/gdpval/`) backed by [`openai/gdpval`](https://huggingface.co/datasets/openai/gdpval).
+
+### Prerequisites & Environment
+
+- Set `HF_HOME` before running `prepare` so the Hugging Face dataset snapshot is cached off the system volume:
+  ```bash
+  export HF_HOME=/Volumes/Samsung980/hf-home/
+  ```
+- Install LibreOffice (`soffice`) for Office-to-PDF/PNG rendering and Excel formula recalculation:
+  ```bash
+  brew install --cask libreoffice
+  ```
+- `fair-eval prepare --evals gdpval` builds `output/_datasets/gdpval/manifest.json`, extracts/renders judge-only gold references under `output/_references/gdpval/<task_id>/`, and provisions an isolated read-only Python toolchain (`~/Library/Caches/fair-eval/candidate-venv`) mounted read-only inside the Seatbelt sandbox.
+
+### Subset & Task Filtering
+
+By default `evals/gdpval/eval.yaml` runs `stratified-18` (9 sectors × 2 tasks = 18 tasks). Override selection on `prepare`, `run`, `verify`, `judge`, `report`, or `all`:
+
+```bash
+# Default stratified-18 subset
+uv run fair-eval all --evals gdpval
+
+# Full 220-task benchmark or specific sectors/tasks
+uv run fair-eval all --evals gdpval --subset full
+uv run fair-eval all --evals gdpval --sectors "Finance and Insurance,Manufacturing"
+uv run fair-eval run --evals gdpval --tasks 0ed38524-a4ad-405f-9dee-7b2252659aad
 ```

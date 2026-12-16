@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 from pathlib import Path
 
 import openpyxl
@@ -899,5 +900,302 @@ def test_parse_gdpval_verdicts_rejects_non_boolean_met(bad_met: object):
     assert len(verdicts) == 1
     assert verdicts[0].met is False
     assert verdicts[0].score_weight == 2.0
+
+
+def test_gdpval_suite_reporting_markdown_summary_and_html_drilldown(tmp_path: Path):
+    from fair_eval.reporter import generate_reports
+
+    trial_dir = tmp_path / "output" / "001"
+    meta_dir = trial_dir / "m-alpha" / "gdpval" / ".fair-eval"
+    meta_dir.mkdir(parents=True)
+    (meta_dir / "run.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "model_slug": "m-alpha",
+                "model_id": "prov/alpha",
+                "eval_slug": "gdpval",
+                "status": "ok",
+                "exit_code": 0,
+                "started_at": "2026-12-16T10:00:00+08:00",
+                "finished_at": "2026-12-16T10:05:00+08:00",
+                "duration_sec": 30.0,
+                "usage": {"total_tokens": 500},
+                "cost_usd": 0.25,
+                "files_created": ["tasks/t1/deliverables/out.xlsx"],
+                "command_args": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (meta_dir / "verify.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "profile": "gdpval_deliverables",
+                "verified_at": "2026-12-16T10:06:00+08:00",
+                "expected_html_count": 2,
+                "found_html_count": 1,
+                "keyword_matches": {},
+                "passed": True,
+                "summary_errors": [],
+                "pages": [],
+                "suite_verify": {"task_count": 2, "passed_tasks": 2, "selected_task_ids": ["t1", "t2"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (meta_dir / "judge.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "judged_at": "2026-12-16T10:07:00+08:00",
+                "judge_count": 2,
+                "judges": [],
+                "scores": [],
+                "weighted_total": 82.5,
+                "score_std": 2.5,
+                "score_spread": 5.0,
+                "suite_summary": {
+                    "subset": "stratified-18",
+                    "selected_task_ids": ["t1", "t2"],
+                    "task_count": 2,
+                    "completed_tasks": 2,
+                    "zero_deliverable_tasks": 0,
+                    "by_sector": {
+                        "Finance <script>alert(1)</script>": {
+                            "mean_score": 90.0,
+                            "score_std": 0.0,
+                            "task_count": 1,
+                            "completed_tasks": 1,
+                            "zero_deliverable_tasks": 0,
+                        },
+                        "Manufacturing": {
+                            "mean_score": 75.0,
+                            "score_std": 0.0,
+                            "task_count": 1,
+                            "completed_tasks": 1,
+                            "zero_deliverable_tasks": 0,
+                        },
+                    },
+                    "by_occupation": {},
+                    "tasks": [
+                        {
+                            "task_id": "t1",
+                            "sector": "Finance <script>alert(1)</script>",
+                            "occupation": "Analysts",
+                            "run_status": "ok",
+                            "verify_passed": True,
+                            "score": 90.0,
+                            "score_std": 2.0,
+                            "rubric_met": 3,
+                            "rubric_total": 4,
+                            "deliverable_links": [
+                                {
+                                    "label": "deliverables/out.xlsx",
+                                    "href": "../m-alpha/gdpval/tasks/t1/deliverables/out.xlsx",
+                                }
+                            ],
+                            "render_links": [
+                                {
+                                    "label": "out.xlsx (p1)",
+                                    "href": "../m-alpha/gdpval/tasks/t1/.fair-eval/renders/out-p01.png",
+                                }
+                            ],
+                        },
+                        {
+                            "task_id": "t2",
+                            "sector": "Manufacturing",
+                            "occupation": "Managers",
+                            "run_status": "ok",
+                            "verify_passed": True,
+                            "score": 75.0,
+                            "score_std": 3.0,
+                            "rubric_met": 2,
+                            "rubric_total": 3,
+                            "deliverable_links": [],
+                            "render_links": [],
+                        },
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = BenchmarkConfig(
+        judges=[
+            JudgeConfig(slug="j1", model="prov/j1"),
+            JudgeConfig(slug="j2", model="prov/j2"),
+        ],
+        models=[ModelSpec(slug="m-alpha", model="prov/alpha", thinking="high")],
+    )
+    ev = EvalConfig(kind="gdpval", slug="gdpval", title="GDPval-AA", tools=["read"])
+
+    summary_p, md_p, html_p = generate_reports(cfg, [ev], trial_dir, trial_id="001")
+    summary = json.loads(summary_p.read_text(encoding="utf-8"))
+    assert summary["by_eval"]["gdpval"][0]["suite_summary"]["subset"] == "stratified-18"
+
+    md_text = md_p.read_text(encoding="utf-8")
+    assert "| Rank | Model | Thinking | Avg Score | gdpval | Verify |" in md_text
+    assert "## Suite Breakdown: gdpval" in md_text
+    assert "Manufacturing" in md_text
+    assert md_text.index("## Suite Breakdown: gdpval") < md_text.index("## Failures & Anomalies")
+
+    html_text = html_p.read_text(encoding="utf-8")
+    assert "<script>alert(1)</script>" not in html_text
+    assert "Task Breakdown (2/2 tasks)" in html_text
+    assert "../m-alpha/gdpval/tasks/t1/deliverables/out.xlsx" in html_text
+    assert "openModal(this.src)" in html_text
+
+
+def test_gdpval_cli_end_to_end_mock_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from typer.testing import CliRunner
+
+    from fair_eval.cli import app
+
+    snap_dir = _create_mock_hf_snapshot(tmp_path / "hf-snap")
+    evals_dir = tmp_path / "evals"
+    gdp_dir = evals_dir / "gdpval"
+    gdp_dir.mkdir(parents=True)
+    (gdp_dir / "eval.yaml").write_text(
+        f"""
+kind: "gdpval"
+slug: "gdpval"
+title: "GDPval Mock"
+tools: ["read", "write", "bash"]
+gdpval:
+  default_subset: "full"
+  candidate_venv_dir: "{tmp_path / 'cand-venv'}"
+""",
+        encoding="utf-8",
+    )
+
+    venv_dir = tmp_path / "cand-venv"
+    (venv_dir / "bin").mkdir(parents=True)
+    (venv_dir / "bin" / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    (venv_dir / ".fair-eval-venv.json").write_text(
+        json.dumps(
+            {
+                "packages": [
+                    "openpyxl",
+                    "python-docx",
+                    "python-pptx",
+                    "pypdf",
+                    "reportlab",
+                    "pandas",
+                    "matplotlib",
+                    "pillow",
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg_path = tmp_path / "models.yaml"
+    cfg_path.write_text(
+        """
+defaults:
+  max_time: "2m"
+  max_cost: 1.0
+  concurrency: 2
+judge:
+  model: "mock/judge"
+  thinking: "high"
+models:
+  - slug: "model-ok"
+    model: "mock/ok"
+    thinking: "high"
+""",
+        encoding="utf-8",
+    )
+
+    mock_omp = tmp_path / "omp"
+    mock_omp.write_text(
+        f"#!{sys.executable}\n"
+        + """import json, openpyxl, pathlib, sys
+args = sys.argv[1:]
+if args[:2] == ["models", "--json"]:
+    print(json.dumps({"models": [
+        {"selector": "mock/ok", "id": "ok", "thinking": ["high"]},
+        {"selector": "mock/judge", "id": "judge", "thinking": ["high"]},
+    ]}))
+    sys.exit(0)
+if args[:1] == ["--version"]:
+    print("omp/mock-1.0")
+    sys.exit(0)
+model = next(a.split("=", 1)[1] for a in args if a.startswith("--model="))
+cwd = pathlib.Path(next(a.split("=", 1)[1] for a in args if a.startswith("--cwd=")))
+sess = pathlib.Path(next(a.split("=", 1)[1] for a in args if a.startswith("--session-dir=")))
+sess.mkdir(parents=True, exist_ok=True)
+(sess / "s.jsonl").write_text("{}\\n", encoding="utf-8")
+prompt = args[-1]
+
+if model == "mock/judge":
+    assert "model-ok" not in prompt
+    cid = "Candidate-" + prompt.split("Candidate-")[1].split()[0].strip(".,:")
+    verify_sum = json.loads((cwd / "verify_summary.json").read_text(encoding="utf-8"))
+    if verify_sum["task_id"] == "task-fin-001":
+        criteria = [
+            {"item_id": "r-fin-1", "met": True, "evidence": "Found 1200"},
+            {"item_id": "r-fin-2", "met": False, "evidence": "Currency ok"},
+        ]
+    else:
+        criteria = [{"item_id": "r-mfg-1", "met": True, "evidence": "Clear memo"}]
+    print(json.dumps({
+        "type": "yield",
+        "data": {
+            "candidate_id": cid,
+            "criteria": criteria,
+            "strengths": ["complete"],
+            "weaknesses": [],
+            "overall_comment": "good",
+        },
+        "cost_usd": 0.01,
+    }))
+    sys.exit(0)
+
+if "task-fin-001" in prompt:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = "Q1 Revenue"
+    ws["B1"] = 1200
+    wb.save(cwd / "deliverables" / "report.xlsx")
+else:
+    (cwd / "deliverables" / "memo.txt").write_text("Executive memo", encoding="utf-8")
+print(json.dumps({"type": "result", "cost_usd": 0.05, "usage": {"total_tokens": 120}}))
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    mock_omp.chmod(mock_omp.stat().st_mode | stat.S_IEXEC)
+
+    monkeypatch.setattr(
+        "fair_eval.adapters.gdpval._snapshot_download",
+        lambda **kwargs: str(snap_dir),
+    )
+
+    out_dir = tmp_path / "output"
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "all",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--output-dir",
+            str(out_dir),
+            "--omp-bin",
+            str(mock_omp),
+            "--no-sandbox",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    summary = json.loads((out_dir / "001" / "_reports" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["leaderboard"][0]["avg_score"] == 100.0
+    assert (out_dir / "001" / "_reports" / "leaderboard.md").exists()
+    assert (out_dir / "001" / "_reports" / "report.html").exists()
 
 

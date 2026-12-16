@@ -127,6 +127,53 @@
 
     {% for ev in evals %}
     <div class="eval-pane {% if loop.first %}active{% endif %}" id="pane-{{ ev.slug }}">
+      {% set suite_items = by_eval[ev.slug] | selectattr('suite_summary') | list %}
+      {% if suite_items %}
+        {% set ns = namespace(sectors=[]) %}
+        {% for sit in suite_items %}
+          {% for sec_name in (sit.suite_summary.by_sector or {}).keys() %}
+            {% if sec_name not in ns.sectors %}
+              {% set ns.sectors = ns.sectors + [sec_name] %}
+            {% endif %}
+          {% endfor %}
+        {% endfor %}
+        {% set sorted_sectors = ns.sectors | sort %}
+        {% if sorted_sectors %}
+        <div style="margin-bottom: 18px; overflow-x: auto;">
+          <h3 style="margin: 0 0 8px; font-size: 15px;">Sector Score Matrix</h3>
+          <table>
+            <thead>
+              <tr>
+                <th>Model</th>
+                {% for sec in sorted_sectors %}<th>{{ sec }}</th>{% endfor %}
+                <th>Zero-Deliv</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for sit in suite_items %}
+              <tr>
+                <td><strong>{{ sit.model_slug }}</strong></td>
+                {% for sec in sorted_sectors %}
+                  {% set sec_info = (sit.suite_summary.by_sector or {}).get(sec) %}
+                  <td>
+                    {% if sec_info and sec_info.mean_score is not none %}
+                      <strong>{{ '%.1f'|format(sec_info.mean_score) }}</strong>
+                      <small style="color:var(--muted)">({{ sec_info.completed_tasks }}/{{ sec_info.task_count }})</small>
+                    {% elif sec_info %}
+                      N/A <small style="color:var(--muted)">({{ sec_info.completed_tasks }}/{{ sec_info.task_count }})</small>
+                    {% else %}
+                      -
+                    {% endif %}
+                  </td>
+                {% endfor %}
+                <td>{{ sit.suite_summary.zero_deliverable_tasks or 0 }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      {% endif %}
       <div class="grid">
         {% for item in by_eval[ev.slug] %}
         <div class="card">
@@ -199,6 +246,49 @@
               <p style="color:var(--err)"><strong>Run error:</strong> {{ item.run_error }}</p>
             {% endif %}
           </details>
+          {% if item.suite_summary and item.suite_summary.tasks %}
+          <details>
+            <summary>Task Breakdown ({{ item.suite_summary.completed_tasks }}/{{ item.suite_summary.task_count }} tasks)</summary>
+            {% for t in item.suite_summary.tasks %}
+            <div style="border-top:1px solid var(--border); padding:8px 0; margin-top:6px;">
+              <div style="display:flex; justify-content:space-between; gap:8px;">
+                <div>
+                  <code>{{ t.task_id }}</code>
+                  <span style="color:var(--muted); font-size:12px;">· {{ t.sector }} / {{ t.occupation }}</span>
+                </div>
+                <div>
+                  {% if t.score is not none %}
+                    <strong>{{ '%.1f'|format(t.score) }}/100</strong>
+                    {% if t.score_std is not none and item.judge_count > 1 %}
+                      <small style="color:var(--muted)">(±{{ '%.1f'|format(t.score_std) }})</small>
+                    {% endif %}
+                  {% else %}
+                    <strong>N/A</strong>
+                  {% endif %}
+                  <small style="color:var(--muted)">· rubric {{ t.rubric_met }}/{{ t.rubric_total }}</small>
+                </div>
+              </div>
+              {% if t.deliverable_links %}
+              <div class="links">
+                {% for dlink in t.deliverable_links %}
+                  <a href="{{ dlink.href }}" target="_blank" rel="noopener">{{ dlink.label }}</a>
+                {% endfor %}
+              </div>
+              {% endif %}
+              {% if t.render_links %}
+              <div class="shots">
+                {% for rlink in t.render_links %}
+                <div class="shot">
+                  <img src="{{ rlink.href }}" alt="{{ rlink.label }}" onclick="openModal(this.src)">
+                  <span>{{ rlink.label }}</span>
+                </div>
+                {% endfor %}
+              </div>
+              {% endif %}
+            </div>
+            {% endfor %}
+          </details>
+          {% endif %}
         </div>
         {% endfor %}
       </div>
