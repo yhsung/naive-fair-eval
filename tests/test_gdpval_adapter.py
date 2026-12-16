@@ -1,0 +1,361 @@
+from __future__ import annotations
+
+import json
+import os
+import stat
+from pathlib import Path
+
+import openpyxl
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from fair_eval.adapters.base import AdapterContext, TaskFilter
+from fair_eval.config import BenchmarkConfig, EvalConfig, GdpvalConfig, JudgeConfig, ModelSpec
+
+
+def _create_mock_hf_snapshot(snapshot_dir: Path) -> Path:
+    data_dir = snapshot_dir / "data"
+    ref_dir = snapshot_dir / "reference_files" / "t1"
+    ref_dup_dir = snapshot_dir / "reference_files" / "t1_extra"
+    gold_dir = snapshot_dir / "deliverable_files"
+    for d in (data_dir, ref_dir, ref_dup_dir, gold_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    wb_ref = openpyxl.Workbook()
+    ws_ref = wb_ref.active
+    ws_ref["A1"] = "Quarter"
+    ws_ref["B1"] = "Revenue"
+    ws_ref["A2"] = "Q1"
+    ws_ref["B2"] = 1200
+    wb_ref.save(ref_dir / "input.xlsx")
+
+    (ref_dup_dir / "input.xlsx").write_text("secondary input copy", encoding="utf-8")
+
+    wb_gold = openpyxl.Workbook()
+    ws_gold = wb_gold.active
+    ws_gold["A1"] = "Total"
+    ws_gold["A2"] = 1200
+    wb_gold.save(gold_dir / "gold_t1.xlsx")
+
+    (gold_dir / "gold_t2.txt").write_text("Gold summary for task 2", encoding="utf-8")
+
+    rows = [
+        {
+            "task_id": "task-fin-001",
+            "sector": "Finance and Insurance",
+            "occupation": "Financial Analysts",
+            "prompt": "Analyze Q1 revenue from the attached spreadsheet and save deliverables/report.xlsx.",
+            "reference_files": [
+                "reference_files/t1/input.xlsx",
+                "reference_files/t1_extra/input.xlsx",
+            ],
+            "deliverable_files": ["deliverable_files/gold_t1.xlsx"],
+            "rubric_pretty": "[+2] Contains Q1 revenue\n[-1] Uses wrong currency",
+            "rubric_json": json.dumps(
+                [
+                    {
+                        "rubric_item_id": "r-fin-1",
+                        "score": 2,
+                        "criterion": "Contains Q1 revenue 1200",
+                    },
+                    {
+                        "rubric_item_id": "r-fin-2",
+                        "score": -1,
+                        "criterion": "Uses wrong currency",
+                    },
+                ]
+            ),
+        },
+        {
+            "task_id": "task-mfg-002",
+            "sector": "Manufacturing",
+            "occupation": "Operations Managers",
+            "prompt": "Write an executive memo into deliverables/memo.txt.",
+            "reference_files": [],
+            "deliverable_files": ["deliverable_files/gold_t2.txt"],
+            "rubric_pretty": "[+3] Clear memo",
+            "rubric_json": json.dumps(
+                [
+                    {
+                        "rubric_item_id": "r-mfg-1",
+                        "score": 3,
+                        "criterion": "Clear executive memo",
+                    }
+                ]
+            ),
+        },
+    ]
+    table = pa.Table.from_pylist(rows)
+    pq.write_table(table, data_dir / "train-00000-of-00001.parquet")
+    return snapshot_dir
+
+
+def test_parse_rubric_json_and_validation():
+    from fair_eval.adapters.gdpval import parse_rubric_json
+
+    items, r_hash = parse_rubric_json(
+        json.dumps(
+            [
+                {"rubric_item_id": "a", "score": 3, "criterion": "Good"},
+                {"score": -1, "criterion": "Bad"},
+            ]
+        )
+    )
+    assert [i.item_id for i in items] == ["a", "item-02"]
+    assert [i.score for i in items] == [3.0, -1.0]
+    assert len(r_hash) == 64
+
+    with pytest.raises(ValueError, match="max_positive_points"):
+        parse_rubric_json(json.dumps([{"rubric_item_id": "neg", "score": -2, "criterion": "Only neg"}]))
+
+    with pytest.raises(ValueError, match="Duplicate"):
+        parse_rubric_json(
+            json.dumps(
+                [
+                    {"rubric_item_id": "dup", "score": 1, "criterion": "1"},
+                    {"rubric_item_id": "dup", "score": 2, "criterion": "2"},
+                ]
+            )
+        )
+
+
+def test_manifest_build_cache_and_task_selection_priority(tmp_path: Path):
+    from fair_eval.adapters.gdpval import load_or_build_manifest, resolve_selected_tasks
+
+    snap_dir = _create_mock_hf_snapshot(tmp_path / "hf-snap")
+    evals_dir = tmp_path / "evals" / "gdpval"
+    (evals_dir / "subsets").mkdir(parents=True)
+    (evals_dir / "subsets" / "smoke-1.yaml").write_text(
+        """
+name: "smoke-1"
+dataset_repo: "openai/gdpval"
+task_ids:
+  - "task-mfg-002"
+""",
+        encoding="utf-8",
+    )
+    eval_cfg = EvalConfig(
+        kind="gdpval",
+        slug="gdpval",
+        title="GDPval",
+        tools=["read", "write", "bash"],
+        gdpval=GdpvalConfig(default_subset="smoke-1"),
+        eval_dir=evals_dir,
+    )
+    ref_root = tmp_path / "output"
+    calls = 0
+
+    def _mock_download(**kwargs):
+        nonlocal calls
+        calls += 1
+        return str(snap_dir)
+
+    m1 = load_or_build_manifest(eval_cfg, ref_root, download_fn=_mock_download)
+    assert calls == 1
+    assert len(m1.tasks) == 2
+    assert (ref_root / "_datasets" / "gdpval" / "manifest.json").exists()
+
+    # Cache hit skips download_fn
+    m2 = load_or_build_manifest(eval_cfg, ref_root, download_fn=_mock_download)
+    assert calls == 1
+    assert m2.tasks[0].task_id == m1.tasks[0].task_id
+
+    # Force rebuild calls download_fn again
+    load_or_build_manifest(eval_cfg, ref_root, force=True, download_fn=_mock_download)
+    assert calls == 2
+
+    # Priority: default_subset < --subset < --sectors < --tasks
+    lbl, sel = resolve_selected_tasks(m1, eval_cfg, TaskFilter(), evals_dir=evals_dir)
+    assert lbl == "smoke-1"
+    assert [t.task_id for t in sel] == ["task-mfg-002"]
+
+    lbl, sel = resolve_selected_tasks(m1, eval_cfg, TaskFilter(subset="full"), evals_dir=evals_dir)
+    assert lbl == "full"
+    assert [t.task_id for t in sel] == ["task-fin-001", "task-mfg-002"]
+
+    lbl, sel = resolve_selected_tasks(
+        m1,
+        eval_cfg,
+        TaskFilter(subset="smoke-1", sectors=("finance and insurance",)),
+        evals_dir=evals_dir,
+    )
+    assert [t.task_id for t in sel] == ["task-fin-001"]
+
+    lbl, sel = resolve_selected_tasks(
+        m1,
+        eval_cfg,
+        TaskFilter(subset="full", sectors=("Manufacturing",), tasks=("task-fin-001",)),
+        evals_dir=evals_dir,
+    )
+    assert [t.task_id for t in sel] == ["task-fin-001"]
+
+    with pytest.raises(ValueError, match="Unknown task_id"):
+        resolve_selected_tasks(m1, eval_cfg, TaskFilter(tasks=("missing-id",)), evals_dir=evals_dir)
+
+    with pytest.raises(ValueError, match="Finance and Insurance"):
+        resolve_selected_tasks(m1, eval_cfg, TaskFilter(sectors=("Aerospace",)), evals_dir=evals_dir)
+
+
+def test_stage_reference_files_physical_copy_and_collision_prefix(tmp_path: Path):
+    from fair_eval.adapters.gdpval import (
+        load_or_build_manifest,
+        stage_gdpval_reference_files,
+    )
+
+    snap_dir = _create_mock_hf_snapshot(tmp_path / "hf-snap")
+    eval_cfg = EvalConfig(kind="gdpval", slug="gdpval", title="GDPval", tools=["read"])
+    manifest = load_or_build_manifest(
+        eval_cfg, tmp_path / "out", download_fn=lambda **_: str(snap_dir)
+    )
+    fin_task = next(t for t in manifest.tasks if t.task_id == "task-fin-001")
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    staged_names, hashes = stage_gdpval_reference_files(fin_task, snap_dir, work_dir)
+    assert staged_names == ["01_input.xlsx", "02_input.xlsx"]
+    assert (work_dir / "deliverables").is_dir()
+    for name in staged_names:
+        p = work_dir / "reference_files" / name
+        assert p.is_file() and not p.is_symlink()
+        assert f"reference_files/{name}" in hashes
+
+
+async def test_gdpval_run_matrix_excludes_unmodified_refs_and_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from fair_eval.adapters.gdpval import GdpvalAdapter
+
+    snap_dir = _create_mock_hf_snapshot(tmp_path / "hf-snap")
+    evals_dir = tmp_path / "evals" / "gdpval"
+    evals_dir.mkdir(parents=True)
+    eval_cfg = EvalConfig(
+        kind="gdpval",
+        slug="gdpval",
+        title="GDPval",
+        tools=["read", "write", "bash"],
+        gdpval=GdpvalConfig(
+            default_subset="full",
+            include_gold_deliverables=True,
+            candidate_venv_dir=str(tmp_path / "cand-venv"),
+        ),
+        eval_dir=evals_dir,
+    )
+    cfg = BenchmarkConfig(
+        judge=JudgeConfig(model="mock/judge"),
+        models=[ModelSpec(slug="m1", model="mock/m1")],
+    )
+
+    # Create a minimal fake candidate-venv so prepare skips real uv pip downloads
+    venv_dir = tmp_path / "cand-venv"
+    (venv_dir / "bin").mkdir(parents=True)
+    (venv_dir / "bin" / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    (venv_dir / ".fair-eval-venv.json").write_text(
+        json.dumps(
+            {
+                "packages": [
+                    "openpyxl",
+                    "python-docx",
+                    "python-pptx",
+                    "pypdf",
+                    "reportlab",
+                    "pandas",
+                    "matplotlib",
+                    "pillow",
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Mock omp executable: fails task-mfg-002 on first call, succeeds on second call
+    state_file = tmp_path / "omp_state.txt"
+    mock_omp = tmp_path / "omp"
+    mock_omp.write_text(
+        f"""#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+if args[:1] == ["--version"]:
+    print("omp/test-1.0")
+    sys.exit(0)
+cwd = pathlib.Path(next(a.split("=", 1)[1] for a in args if a.startswith("--cwd=")))
+sess = pathlib.Path(next(a.split("=", 1)[1] for a in args if a.startswith("--session-dir=")))
+sess.mkdir(parents=True, exist_ok=True)
+(sess / "s.jsonl").write_text("{{}}\\n", encoding="utf-8")
+prompt = args[-1]
+if "task-fin-001" in prompt:
+    # Verify reference files are physical and readable
+    ref = cwd / "reference_files" / "01_input.xlsx"
+    assert ref.exists() and not ref.is_symlink()
+    (cwd / "deliverables" / "report.txt").write_text("Q1 revenue 1200", encoding="utf-8")
+    print(json.dumps({{"type": "result", "cost_usd": 0.12, "usage": {{"total_tokens": 100}}}}))
+    sys.exit(0)
+state = pathlib.Path({str(state_file)!r})
+if not state.exists():
+    state.write_text("ran_once", encoding="utf-8")
+    print("boom on task 2", file=sys.stderr)
+    sys.exit(1)
+(cwd / "deliverables" / "memo.txt").write_text("Executive memo", encoding="utf-8")
+print(json.dumps({{"type": "result", "cost_usd": 0.08, "usage": {{"total_tokens": 80}}}}))
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    mock_omp.chmod(mock_omp.stat().st_mode | stat.S_IEXEC)
+
+    monkeypatch.setattr(
+        "fair_eval.adapters.gdpval._snapshot_download",
+        lambda **kwargs: str(snap_dir),
+    )
+
+    adapter = GdpvalAdapter()
+    ref_root = tmp_path / "output"
+    trial_dir = ref_root / "001"
+    trial_dir.mkdir(parents=True)
+
+    prep_ctx = AdapterContext(
+        config=cfg,
+        output_dir=ref_root,
+        references_root=ref_root,
+        evals_dir=tmp_path / "evals",
+    )
+    prep = await adapter.prepare(eval_cfg, prep_ctx)
+    assert prep.item_count == 2
+    assert (ref_root / "_references" / "gdpval" / "task-fin-001" / "gold" / "meta.json").exists()
+    assert (
+        ref_root / "_references" / "gdpval" / "task-fin-001" / "inputs"
+    ).is_dir()
+
+    from fair_eval.sandbox import NoopSandbox
+
+    run_ctx = AdapterContext(
+        config=cfg,
+        output_dir=trial_dir,
+        references_root=ref_root,
+        evals_dir=tmp_path / "evals",
+        trial_id="001",
+        omp_bin=str(mock_omp),
+        concurrency=2,
+        sandbox=NoopSandbox(),
+    )
+    res1 = await adapter.run_matrix([eval_cfg], cfg.models, run_ctx)
+    assert len(res1) == 1
+    suite_run_1, skipped_1 = res1[0]
+    assert skipped_1 is False
+    assert suite_run_1.status == "error"
+    assert suite_run_1.suite_run["ok_count"] == 1
+    assert suite_run_1.suite_run["error_count"] == 1
+
+    # Unmodified reference_files must NOT be copied to tasks/task-fin-001/
+    t1_dir = trial_dir / "m1" / "gdpval" / "tasks" / "task-fin-001"
+    assert (t1_dir / "deliverables" / "report.txt").exists()
+    assert not (t1_dir / "reference_files").exists()
+
+    # Re-run resumes task-fin-001 (cached ok) and fixes task-mfg-002
+    res2 = await adapter.run_matrix([eval_cfg], cfg.models, run_ctx)
+    suite_run_2, _ = res2[0]
+    assert suite_run_2.status == "ok"
+    assert suite_run_2.suite_run["ok_count"] == 2
+    assert suite_run_2.suite_run["error_count"] == 0
+    assert suite_run_2.cost_usd == pytest.approx(0.20)
+    assert os.path.exists(trial_dir / "m1" / "gdpval" / ".fair-eval" / "run.json")

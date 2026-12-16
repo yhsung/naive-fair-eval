@@ -48,6 +48,7 @@ class VerifyResult(BaseModel):
     skip_reason: str | None = None
     summary_errors: list[str]
     pages: list[PageVerifyResult]
+    suite_verify: dict[str, Any] | None = None
 
 
 def _now_iso() -> str:

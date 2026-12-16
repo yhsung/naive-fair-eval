@@ -74,6 +74,8 @@ class RunResult(BaseModel):
     command_args: list[str]
     error: str | None = None
     sandbox_backend: str | None = None
+    task_id: str | None = None
+    suite_run: dict[str, Any] | None = None
 
 
 def get_omp_version(omp_bin: str = "omp") -> str | None:

@@ -62,6 +62,13 @@ class AggregatedCriterionScore(BaseModel):
     evidence: str = ""
 
 
+class GdpvalCriterionVerdict(BaseModel):
+    item_id: str
+    score_weight: float
+    met: bool
+    evidence: str
+
+
 class SingleJudgeResult(BaseModel):
     schema_version: int = 1
     judge_slug: str
@@ -71,12 +78,15 @@ class SingleJudgeResult(BaseModel):
     judged_at: str
     judge_cost_usd: float | None = None
     scores: list[CriterionScore]
+    criteria: list[GdpvalCriterionVerdict] | None = None
     weighted_total: float | None = None
     strengths: list[str]
     weaknesses: list[str]
     overall_comment: str
     error: str | None = None
     sandbox_backend: str | None = None
+    rubric_hash: str | None = None
+    include_gold_deliverables: bool | None = None
 
 
 class JudgeResult(BaseModel):
@@ -96,6 +106,7 @@ class JudgeResult(BaseModel):
     overall_comment: str = ""
     error: str | None = None
     sandbox_backend: str | None = None
+    suite_summary: dict[str, Any] | None = None
 
 
 def _now_iso() -> str:
@@ -349,31 +360,33 @@ def _strip_json_fence(text: str) -> str:
     return stripped
 
 
-def _find_candidate_dict(node: Any) -> dict[str, Any] | None:
+def _find_candidate_dict(node: Any, list_key: str = "scores") -> dict[str, Any] | None:
     if isinstance(node, dict):
-        if "scores" in node and isinstance(node["scores"], list) and "candidate_id" in node:
+        if list_key in node and isinstance(node[list_key], list) and "candidate_id" in node:
             return node
         for v in node.values():
-            found = _find_candidate_dict(v)
+            found = _find_candidate_dict(v, list_key=list_key)
             if found is not None:
                 return found
     elif isinstance(node, list):
         for item in node:
-            found = _find_candidate_dict(item)
+            found = _find_candidate_dict(item, list_key=list_key)
             if found is not None:
                 return found
-    elif isinstance(node, str) and "scores" in node and "candidate_id" in node:
+    elif isinstance(node, str) and list_key in node and "candidate_id" in node:
         candidate_text = _strip_json_fence(node)
         if candidate_text.startswith("{"):
             try:
                 parsed = json.loads(candidate_text)
             except json.JSONDecodeError:
                 return None
-            return _find_candidate_dict(parsed)
+            return _find_candidate_dict(parsed, list_key=list_key)
     return None
 
 
-def extract_judge_payload(events_text: str, raw_stdout: str) -> dict[str, Any]:
+def extract_judge_payload(
+    events_text: str, raw_stdout: str, *, list_key: str = "scores"
+) -> dict[str, Any]:
     """Extract structured judge JSON from omp JSONL events (yield tool or assistant JSON)."""
     for raw_line in reversed(events_text.splitlines()):
         line = raw_line.strip()
@@ -383,13 +396,13 @@ def extract_judge_payload(events_text: str, raw_stdout: str) -> dict[str, Any]:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-        found = _find_candidate_dict(ev)
+        found = _find_candidate_dict(ev, list_key=list_key)
         if found is not None:
             return found
     stripped = _strip_json_fence(raw_stdout)
     if stripped.startswith("{"):
         parsed = json.loads(stripped)
-        found = _find_candidate_dict(parsed)
+        found = _find_candidate_dict(parsed, list_key=list_key)
         if found is not None:
             return found
     raise ValueError("Unable to extract structured judge JSON payload from omp output")
