@@ -69,6 +69,9 @@ class SandboxSpec:
     extra_read_paths: tuple[Path, ...] = ()
     extra_write_paths: tuple[Path, ...] = ()
     extra_ro_files: tuple[Path, ...] = ()
+    extra_ro_subpaths: tuple[Path, ...] = ()
+    prepend_path_dirs: tuple[Path, ...] = ()
+    extra_env: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -181,6 +184,39 @@ def validate_extra_paths(
     return tuple(validated)
 
 
+def resolve_venv_ro_subpaths(
+    venv_dir: Path,
+    *,
+    home_real: Path | None = None,
+) -> tuple[Path, ...]:
+    """Resolve read-only subpaths for an isolated Python venv and its managed interpreter root."""
+    home = (home_real if home_real is not None else Path.home()).resolve()
+    volumes = Path("/Volumes")
+    broad_roots = (Path("/"), home, home.parent, volumes, volumes.resolve(), Path("/Users"))
+
+    resolved_venv = Path(os.path.expanduser(str(venv_dir))).resolve()
+    candidates: list[Path] = []
+
+    def _add_if_safe(candidate: Path) -> None:
+        res = candidate.resolve()
+        if any(_is_within_or_equal(root, res) for root in broad_roots):
+            raise ValueError(f"Managed venv subpath is too broad and forbidden: {res}")
+        if res not in candidates:
+            candidates.append(res)
+
+    _add_if_safe(resolved_venv)
+    for py_name in ("python3", "python"):
+        py_link = resolved_venv / "bin" / py_name
+        if py_link.exists() or py_link.is_symlink():
+            py_real = py_link.resolve()
+            if not _is_within_or_equal(py_real, resolved_venv):
+                toolchain_root = py_real.parent.parent
+                if toolchain_root.exists():
+                    _add_if_safe(toolchain_root)
+            break
+    return tuple(candidates)
+
+
 def _sbpl_quote(value: str) -> str:
     if any(ch in value for ch in ("\n", "\r", "\0")):
         raise ValueError(f"Unsafe control character in SBPL path: {value!r}")
@@ -280,7 +316,9 @@ def sanitize_env(
         d_res = d.resolve()
         if d_res.is_dir() or not d_res.exists():
             deny_dirs.append(d_res)
-    allow_read_resolved = [p.resolve() for p in spec.extra_read_paths]
+    allow_read_resolved = [
+        p.resolve() for p in (*spec.extra_read_paths, *spec.extra_ro_subpaths)
+    ]
 
     raw_path = env.get("PATH", "")
     kept_parts: list[str] = []
@@ -300,7 +338,11 @@ def sanitize_env(
             continue
         kept_parts.append(entry)
 
-    env["PATH"] = os.pathsep.join(kept_parts) if kept_parts else _SYSTEM_FALLBACK_PATH
+    prepended = [str(p.resolve()) for p in spec.prepend_path_dirs]
+    combined_parts = prepended + [p for p in kept_parts if p not in prepended]
+    env["PATH"] = os.pathsep.join(combined_parts) if combined_parts else _SYSTEM_FALLBACK_PATH
+    for key, val in spec.extra_env:
+        env[key] = val
     return env
 
 
@@ -377,6 +419,22 @@ def build_seatbelt_profile(spec: SandboxSpec, *, home_real: Path | None = None) 
     omp_natives = (omp_root / "natives").resolve()
     if omp_natives.is_dir():
         ro_subpaths.append(omp_natives)
+
+    broad_roots = (Path("/"), home, home.parent, volumes, volumes.resolve())
+    resolved_deny = [d.resolve() for d in spec.deny_paths]
+    for sub in spec.extra_ro_subpaths:
+        sub_res = sub.resolve()
+        if any(_is_within_or_equal(root, sub_res) for root in broad_roots):
+            raise ValueError(f"Sandbox extra_ro_subpath is too broad and forbidden: {sub_res}")
+        if _paths_overlap(sub_res, sb_parent):
+            raise ValueError(f"Sandbox extra_ro_subpath overlaps sandbox parent: {sub_res}")
+        for denied in resolved_deny:
+            if _paths_overlap(sub_res, denied):
+                raise ValueError(
+                    f"Sandbox extra_ro_subpath {sub_res} overlaps protected path {denied}"
+                )
+        if sub_res not in ro_subpaths:
+            ro_subpaths.append(sub_res)
 
     extra_ro_resolved = [p.resolve() for p in (*spec.extra_read_paths, *spec.extra_write_paths)]
     ancestors = _collect_ancestors([*ro_files, *ro_subpaths, *extra_ro_resolved])

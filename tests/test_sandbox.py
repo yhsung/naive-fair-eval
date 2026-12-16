@@ -396,3 +396,141 @@ except PermissionError:
         )
         assert proc_j.stdout.strip() == "EPERM"
         assert not (ws_judge.work_dir / "tamper.txt").exists()
+
+
+def test_seatbelt_extra_ro_subpaths_prepend_path_and_extra_env(tmp_path: Path):
+    from fair_eval.sandbox import resolve_venv_ro_subpaths
+
+    home = tmp_path / "home"
+    (home / ".omp" / "agent").mkdir(parents=True)
+    sb_parent = tmp_path / "sandboxes"
+    run_root = sb_parent / "run-gdp"
+    work = run_root / "work"
+    sess = run_root / "session"
+    tmp_dir = run_root / "tmp"
+    for d in (work, sess, tmp_dir):
+        d.mkdir(parents=True)
+
+    repo_root = tmp_path / "repo"
+    out_dir = repo_root / "output"
+    out_dir.mkdir(parents=True)
+
+    # Simulate a uv-managed Python toolchain symlinked inside candidate-venv
+    uv_py_root = home / ".local" / "share" / "uv" / "python" / "cpython-3.12.8"
+    (uv_py_root / "bin").mkdir(parents=True)
+    real_py = uv_py_root / "bin" / "python3.12"
+    real_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    cand_venv = home / "Library" / "Caches" / "fair-eval" / "candidate-venv"
+    (cand_venv / "bin").mkdir(parents=True)
+    os.symlink(real_py, cand_venv / "bin" / "python3")
+
+    ro_subpaths = resolve_venv_ro_subpaths(cand_venv, home_real=home)
+    assert ro_subpaths == (cand_venv.resolve(), uv_py_root.resolve())
+
+    spec = SandboxSpec(
+        stage="run",
+        sandbox_parent=sb_parent,
+        run_root=run_root,
+        work_dir=work,
+        work_writable=True,
+        session_dir=sess,
+        tmp_dir=tmp_dir,
+        omp_bin="omp",
+        deny_paths=(out_dir, repo_root),
+        extra_ro_subpaths=ro_subpaths,
+        prepend_path_dirs=(cand_venv.resolve() / "bin",),
+        extra_env=(
+            ("MPLCONFIGDIR", str(tmp_dir.resolve() / "mpl")),
+            ("XDG_CONFIG_HOME", str(tmp_dir.resolve() / "xdg-config")),
+        ),
+    )
+
+    profile = build_seatbelt_profile(spec, home_real=home)
+    assert f'(allow file-read* (subpath "{cand_venv.resolve()}"))' in profile
+    assert f'(allow file-read* (subpath "{uv_py_root.resolve()}"))' in profile
+    assert f'(allow file-write* (subpath "{cand_venv.resolve()}"))' not in profile
+    assert f'(deny file-read* (subpath "{home.resolve()}"))' in profile
+    assert f'(deny file-read* (subpath "{out_dir.resolve()}"))' in profile
+
+    env = sanitize_env(
+        spec,
+        base_env={"PATH": f"{home / 'bin'}:/opt/homebrew/bin:/usr/bin:/bin", "HOME": str(home)},
+        home_real=home,
+    )
+    path_parts = env["PATH"].split(os.pathsep)
+    assert path_parts[0] == str(cand_venv.resolve() / "bin")
+    assert str(home / "bin") not in path_parts
+    assert env["MPLCONFIGDIR"] == str(tmp_dir.resolve() / "mpl")
+    assert env["XDG_CONFIG_HOME"] == str(tmp_dir.resolve() / "xdg-config")
+
+    # extra_ro_subpaths must reject overlapping deny_paths or broad roots
+    bad_spec = SandboxSpec(
+        stage="run",
+        sandbox_parent=sb_parent,
+        run_root=run_root,
+        work_dir=work,
+        work_writable=True,
+        session_dir=sess,
+        tmp_dir=tmp_dir,
+        omp_bin="omp",
+        deny_paths=(out_dir, repo_root),
+        extra_ro_subpaths=(out_dir,),
+    )
+    with pytest.raises(ValueError, match="protected"):
+        build_seatbelt_profile(bad_spec, home_real=home)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt only")
+def test_seatbelt_extra_ro_subpath_real_probe(tmp_path: Path):
+    backend = SeatbeltSandbox()
+    backend.check_available()
+
+    sb_parent = (tmp_path / "sb-parent").resolve()
+    project_root = (tmp_path / "project").resolve()
+    project_root.mkdir(parents=True)
+    ro_tool_dir = (tmp_path / "ro-tools").resolve()
+    ro_tool_dir.mkdir(parents=True)
+    (ro_tool_dir / "pkg.txt").write_text("installed-ok", encoding="utf-8")
+
+    py3 = _sys_python3()
+    with sandbox_workspace("run", sandbox_parent=sb_parent) as ws:
+        probe = ws.run_root / "probe_ro.py"
+        probe.write_text(
+            """
+import json, pathlib, sys
+ro_file = pathlib.Path(sys.argv[1])
+out = {"read": ro_file.read_text(encoding="utf-8")}
+try:
+    (ro_file.parent / "tamper.txt").write_text("nope", encoding="utf-8")
+    out["write"] = "ALLOWED"
+except PermissionError:
+    out["write"] = "EPERM"
+print(json.dumps(out))
+""",
+            encoding="utf-8",
+        )
+        spec = SandboxSpec(
+            stage="run",
+            sandbox_parent=sb_parent,
+            run_root=ws.run_root,
+            work_dir=ws.work_dir,
+            work_writable=True,
+            session_dir=ws.session_dir,
+            tmp_dir=ws.tmp_dir,
+            omp_bin=py3,
+            deny_paths=(project_root,),
+            extra_ro_subpaths=(ro_tool_dir,),
+        )
+        sb_cmd = backend.prepare_command([py3, str(probe), str(ro_tool_dir / "pkg.txt")], spec)
+        proc = subprocess.run(
+            sb_cmd.argv,
+            cwd=str(sb_cmd.cwd),
+            env=sb_cmd.env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        res = json.loads(proc.stdout)
+        assert res["read"] == "installed-ok"
+        assert res["write"] == "EPERM"
