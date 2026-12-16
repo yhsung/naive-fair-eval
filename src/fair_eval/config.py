@@ -302,7 +302,35 @@ class RubricItem(BaseModel):
         return v
 
 
+EvalKind = Literal["omp_html", "gdpval"]
+
+
+class GdpvalConfig(BaseModel):
+    dataset_repo: str = "openai/gdpval"
+    revision: str = "main"
+    default_subset: str = "stratified-18"
+    include_gold_deliverables: bool = True
+    max_rendered_pages_per_file: int = Field(default=6, ge=1, le=20)
+    candidate_image_cap: int = Field(default=8, ge=1, le=20)
+    gold_image_cap: int = Field(default=4, ge=0, le=12)
+    candidate_venv_dir: str = "~/Library/Caches/fair-eval/candidate-venv"
+
+    @field_validator("dataset_repo", "revision", "candidate_venv_dir")
+    @classmethod
+    def _check_non_empty(cls, v: str) -> str:
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("GdpvalConfig string fields must not be empty")
+        return stripped
+
+    @field_validator("default_subset")
+    @classmethod
+    def _check_default_subset(cls, v: str) -> str:
+        return _validate_slug(v)
+
+
 class EvalConfig(BaseModel):
+    kind: EvalKind = "omp_html"
     slug: str
     title: str
     tools: list[str]
@@ -310,8 +338,10 @@ class EvalConfig(BaseModel):
     max_cost: float | None = None
     reference_urls: list[ReferenceUrlSpec] = Field(default_factory=list)
     verify: VerifyConfig = Field(default_factory=VerifyConfig)
-    rubric: list[RubricItem]
-    prompt: str
+    rubric: list[RubricItem] = Field(default_factory=list)
+    prompt: str | None = None
+    gdpval: GdpvalConfig | None = None
+    eval_dir: Path | None = Field(default=None, exclude=True)
 
     @field_validator("slug")
     @classmethod
@@ -344,25 +374,43 @@ class EvalConfig(BaseModel):
 
     @field_validator("prompt")
     @classmethod
-    def _check_prompt(cls, v: str) -> str:
+    def _check_prompt(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
         if not v.strip():
             raise ValueError("prompt.md must not be empty")
         return v.strip()
 
     @model_validator(mode="after")
-    def _check_rubric_and_refs(self) -> EvalConfig:
-        if not self.rubric:
-            raise ValueError("eval.rubric must not be empty")
-        ids = [item.id for item in self.rubric]
-        if len(set(ids)) != len(ids):
-            raise ValueError("Duplicate rubric criterion id")
-        total_weight = sum(item.weight for item in self.rubric)
-        if total_weight != 100:
-            raise ValueError(f"Rubric weights must sum to 100, got {total_weight}")
-        ref_ids = [ref.id for ref in self.reference_urls]
-        if len(set(ref_ids)) != len(ref_ids):
-            raise ValueError("Duplicate reference_urls id")
-        return self
+    def _check_kind_and_fields(self) -> EvalConfig:
+        if self.kind == "omp_html":
+            if self.gdpval is not None:
+                raise ValueError("eval.gdpval is only valid when kind == 'gdpval'")
+            if not self.prompt or not self.prompt.strip():
+                raise ValueError("prompt.md must not be empty")
+            if not self.rubric:
+                raise ValueError("eval.rubric must not be empty")
+            ids = [item.id for item in self.rubric]
+            if len(set(ids)) != len(ids):
+                raise ValueError("Duplicate rubric criterion id")
+            total_weight = sum(item.weight for item in self.rubric)
+            if total_weight != 100:
+                raise ValueError(f"Rubric weights must sum to 100, got {total_weight}")
+            ref_ids = [ref.id for ref in self.reference_urls]
+            if len(set(ref_ids)) != len(ref_ids):
+                raise ValueError("Duplicate reference_urls id")
+            return self
+
+        if self.kind == "gdpval":
+            if self.rubric:
+                raise ValueError("Top-level rubric is not allowed when kind == 'gdpval'")
+            if self.reference_urls:
+                raise ValueError("reference_urls is not allowed when kind == 'gdpval'")
+            if self.gdpval is None:
+                self.gdpval = GdpvalConfig()
+            return self
+
+        raise ValueError(f"Unsupported eval kind: {self.kind!r}")
 
 
 def load_benchmark_config(path: Path) -> BenchmarkConfig:
@@ -375,11 +423,13 @@ def load_eval_config(eval_dir: Path) -> EvalConfig:
     prompt_md = eval_dir / "prompt.md"
     if not eval_yaml.exists():
         raise FileNotFoundError(f"Missing eval.yaml in {eval_dir}")
-    if not prompt_md.exists():
-        raise FileNotFoundError(f"Missing prompt.md in {eval_dir}")
     raw = yaml.safe_load(eval_yaml.read_text(encoding="utf-8")) or {}
-    raw["prompt"] = prompt_md.read_text(encoding="utf-8")
-    cfg = EvalConfig.model_validate(raw)
+    kind = raw.get("kind", "omp_html")
+    if prompt_md.exists():
+        raw["prompt"] = prompt_md.read_text(encoding="utf-8")
+    elif kind == "omp_html":
+        raise FileNotFoundError(f"Missing prompt.md in {eval_dir}")
+    cfg = EvalConfig.model_validate(raw).model_copy(update={"eval_dir": eval_dir.resolve()})
     if cfg.slug != eval_dir.name:
         raise ValueError(
             f"Eval slug {cfg.slug!r} does not match directory name {eval_dir.name!r}"
