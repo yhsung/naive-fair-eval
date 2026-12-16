@@ -506,3 +506,351 @@ async def test_prepare_inputs_cache_invalidation_and_missing_ref_warning(
     assert not sentinel.exists()
     meta2 = json.loads(inputs_meta_path.read_text(encoding="utf-8"))
     assert meta2["commit_sha"] == "sha-2222"
+
+
+def test_compute_gdpval_score_positive_negative_clamping_and_validation():
+    from fair_eval.adapters.gdpval import GdpvalRubricItem, compute_gdpval_score
+    from fair_eval.judge import GdpvalCriterionVerdict
+
+    rubric = [
+        GdpvalRubricItem(item_id="pos1", score=3.0, criterion="Accuracy"),
+        GdpvalRubricItem(item_id="pos2", score=2.0, criterion="Completeness"),
+        GdpvalRubricItem(item_id="neg1", score=-4.0, criterion="Hallucination penalty"),
+    ]
+    # pos1 met (+3), pos2 not met (+0), neg1 not triggered (False) => 3/5 = 60.0
+    score_1 = compute_gdpval_score(
+        [
+            GdpvalCriterionVerdict(item_id="pos1", score_weight=3.0, met=True, evidence="ok"),
+            GdpvalCriterionVerdict(item_id="pos2", score_weight=2.0, met=False, evidence="miss"),
+            GdpvalCriterionVerdict(item_id="neg1", score_weight=-4.0, met=False, evidence="clean"),
+        ],
+        rubric,
+    )
+    assert score_1 == 60.0
+
+    # pos1 not met (0), pos2 met (+2), neg1 triggered (-4) => earned -2 clamped to 0.0
+    score_floor = compute_gdpval_score(
+        [
+            GdpvalCriterionVerdict(item_id="pos1", score_weight=3.0, met=False, evidence="no"),
+            GdpvalCriterionVerdict(item_id="pos2", score_weight=2.0, met=True, evidence="ok"),
+            GdpvalCriterionVerdict(item_id="neg1", score_weight=-4.0, met=True, evidence="bad"),
+        ],
+        rubric,
+    )
+    assert score_floor == 0.0
+
+    with pytest.raises(ValueError, match="Missing"):
+        compute_gdpval_score(
+            [GdpvalCriterionVerdict(item_id="pos1", score_weight=3.0, met=True, evidence="ok")],
+            rubric,
+        )
+
+    with pytest.raises(ValueError, match="Unknown"):
+        compute_gdpval_score(
+            [
+                GdpvalCriterionVerdict(item_id="pos1", score_weight=3.0, met=True, evidence="ok"),
+                GdpvalCriterionVerdict(item_id="pos2", score_weight=2.0, met=True, evidence="ok"),
+                GdpvalCriterionVerdict(item_id="neg1", score_weight=-4.0, met=False, evidence="ok"),
+                GdpvalCriterionVerdict(item_id="extra", score_weight=1.0, met=True, evidence="bad"),
+            ],
+            rubric,
+        )
+
+
+def test_stage_gdpval_blind_bundle_redacts_model_and_caps_images(tmp_path: Path):
+    from fair_eval.adapters.gdpval import (
+        GdpvalRubricItem,
+        GdpvalTask,
+        stage_gdpval_blind_bundle,
+    )
+    from fair_eval.doc_inspect import FileInspectResult, RenderImageMeta, TaskVerifyResult
+
+    task_dir = tmp_path / "output" / "001" / "secret-model-x" / "gdpval" / "tasks" / "t1"
+    deliv_dir = task_dir / "deliverables"
+    ext_dir = task_dir / ".fair-eval" / "extracted"
+    ren_dir = task_dir / ".fair-eval" / "renders"
+    for d in (deliv_dir, ext_dir, ren_dir):
+        d.mkdir(parents=True)
+
+    (deliv_dir / "out.xlsx").write_bytes(b"xlsx")
+    (ext_dir / "out.extracted.md").write_text("# Sheet\n1200", encoding="utf-8")
+    cand_renders: list[RenderImageMeta] = []
+    for idx in range(1, 11):
+        rel = f".fair-eval/renders/p{idx:02d}.png"
+        (task_dir / rel).write_bytes(b"PNG")
+        cand_renders.append(
+            RenderImageMeta(
+                source_rel_path="deliverables/out.xlsx",
+                rel_path=rel,
+                page_number=idx,
+                total_pages=10,
+            )
+        )
+
+    refs_task_dir = tmp_path / "output" / "_references" / "gdpval" / "t1"
+    (refs_task_dir / "inputs").mkdir(parents=True)
+    (refs_task_dir / "gold" / "extracted").mkdir(parents=True)
+    (refs_task_dir / "gold" / "renders").mkdir(parents=True)
+    (refs_task_dir / "inputs" / "in.extracted.md").write_text("Input ref", encoding="utf-8")
+    (refs_task_dir / "gold" / "extracted" / "g.extracted.md").write_text("Gold txt", encoding="utf-8")
+    for idx in range(1, 7):
+        (refs_task_dir / "gold" / "renders" / f"g-p{idx:02d}.png").write_bytes(b"PNG")
+
+    task = GdpvalTask(
+        task_id="t1",
+        sector="Finance",
+        occupation="Analysts",
+        prompt="Build out.xlsx",
+        rubric_items=[GdpvalRubricItem(item_id="i1", score=2.0, criterion="Has 1200")],
+        rubric_hash="abc123",
+    )
+    verify_res = TaskVerifyResult(
+        verified_at="2026-12-16T10:00:00+08:00",
+        found_deliverable_count=1,
+        passed=True,
+        summary_errors=[f"Checked {task_dir}/deliverables/out.xlsx for secret-model-x"],
+        files=[
+            FileInspectResult(
+                rel_path="deliverables/out.xlsx",
+                extension=".xlsx",
+                size_bytes=4,
+                is_primary=True,
+                extracted_rel_path=".fair-eval/extracted/out.extracted.md",
+                render_paths=[r.rel_path for r in cand_renders],
+            )
+        ],
+        renders=cand_renders,
+    )
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    attached, prompt = stage_gdpval_blind_bundle(
+        task=task,
+        task_dir=task_dir,
+        verify_res=verify_res,
+        references_task_dir=refs_task_dir,
+        staging_dir=staging,
+        candidate_id="Candidate-deadbeef",
+        gdpval_cfg=GdpvalConfig(candidate_image_cap=8, gold_image_cap=4),
+        model_slug="secret-model-x",
+    )
+
+    cand_attached = [p for p in attached if p.startswith("renders/cand-")]
+    gold_attached = [p for p in attached if p.startswith("references/gold/renders/gold-")]
+    assert len(cand_attached) == 8
+    assert len(gold_attached) == 4
+    assert len(attached) == 12
+    assert "secret-model-x" not in prompt
+    assert "rubric_json" in prompt or "criterion" in prompt.lower()
+    summary_txt = (staging / "verify_summary.json").read_text(encoding="utf-8")
+    assert "secret-model-x" not in summary_txt
+    assert str(task_dir) not in summary_txt
+
+
+async def test_gdpval_verify_judge_short_circuit_cache_and_all_or_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from fair_eval.adapters import get_adapter
+    from fair_eval.adapters.gdpval import GdpvalAdapter
+    from fair_eval.sandbox import NoopSandbox
+
+    adapter = get_adapter("gdpval")
+    assert isinstance(adapter, GdpvalAdapter)
+
+    snap_dir = _create_mock_hf_snapshot(tmp_path / "hf-snap")
+    evals_dir = tmp_path / "evals" / "gdpval"
+    evals_dir.mkdir(parents=True)
+    eval_cfg = EvalConfig(
+        kind="gdpval",
+        slug="gdpval",
+        title="GDPval",
+        tools=["read", "write"],
+        gdpval=GdpvalConfig(
+            default_subset="full",
+            include_gold_deliverables=True,
+            candidate_venv_dir=str(tmp_path / "cand-venv"),
+        ),
+        eval_dir=evals_dir,
+    )
+    cfg = BenchmarkConfig(
+        judges=[
+            JudgeConfig(slug="j1", model="mock/judge-1", thinking="high"),
+            JudgeConfig(slug="j2", model="mock/judge-2", thinking="high"),
+        ],
+        models=[ModelSpec(slug="m1", model="mock/m1")],
+    )
+
+    venv_dir = tmp_path / "cand-venv"
+    (venv_dir / "bin").mkdir(parents=True)
+    (venv_dir / "bin" / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    (venv_dir / ".fair-eval-venv.json").write_text(
+        json.dumps(
+            {
+                "packages": [
+                    "openpyxl",
+                    "python-docx",
+                    "python-pptx",
+                    "pypdf",
+                    "reportlab",
+                    "pandas",
+                    "matplotlib",
+                    "pillow",
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Seed run outputs directly for task-fin-001 (has deliverable) and task-mfg-002 (no deliverable)
+    ref_root = tmp_path / "output"
+    trial_dir = ref_root / "001"
+    monkeypatch.setattr(
+        "fair_eval.adapters.gdpval._snapshot_download",
+        lambda **kwargs: str(snap_dir),
+    )
+    await adapter.prepare(
+        eval_cfg,
+        AdapterContext(
+            config=cfg,
+            output_dir=ref_root,
+            references_root=ref_root,
+            evals_dir=tmp_path / "evals",
+        ),
+    )
+
+    for tid in ("task-fin-001", "task-mfg-002"):
+        t_meta = trial_dir / "m1" / "gdpval" / "tasks" / tid / ".fair-eval"
+        t_meta.mkdir(parents=True)
+        (t_meta / "run.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "model_slug": "m1",
+                    "model_id": "mock/m1",
+                    "eval_slug": "gdpval",
+                    "task_id": tid,
+                    "status": "ok",
+                    "exit_code": 0,
+                    "started_at": "2026-12-16T10:00:00+08:00",
+                    "finished_at": "2026-12-16T10:01:00+08:00",
+                    "duration_sec": 10.0,
+                    "usage": {},
+                    "files_created": ["deliverables/report.txt"] if tid == "task-fin-001" else [],
+                    "command_args": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+    deliv = trial_dir / "m1" / "gdpval" / "tasks" / "task-fin-001" / "deliverables"
+    deliv.mkdir(parents=True)
+    (deliv / "report.txt").write_text("Q1 revenue 1200", encoding="utf-8")
+
+    ver_ctx = AdapterContext(
+        config=cfg,
+        output_dir=trial_dir,
+        references_root=ref_root,
+        evals_dir=tmp_path / "evals",
+    )
+    ver_res = await adapter.verify_matrix([eval_cfg], cfg.models, ver_ctx)
+    assert len(ver_res) == 1
+    _, _, suite_ver, _ = ver_res[0]
+    assert suite_ver.passed is False  # task-mfg-002 has 0 deliverables
+    assert suite_ver.suite_verify["passed_tasks"] == 1
+    assert suite_ver.suite_verify["task_count"] == 2
+
+    # Mock omp judge: j2 fails twice (cnt <= 2) on first run so suite weighted_total must be None;
+    # on second run j2 succeeds (cnt >= 3) so task-fin-001 gets 100.0 and task-mfg-002 gets 0.0 -> suite=50.0.
+    j2_state = tmp_path / "j2_count.txt"
+    mock_omp = tmp_path / "omp_judge"
+    mock_omp.write_text(
+        f"""#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+model = next(a.split("=", 1)[1] for a in args if a.startswith("--model="))
+sess = pathlib.Path(next(a.split("=", 1)[1] for a in args if a.startswith("--session-dir=")))
+sess.mkdir(parents=True, exist_ok=True)
+(sess / "s.jsonl").write_text("{{}}\\n", encoding="utf-8")
+calls_log = pathlib.Path({str(tmp_path / 'judge_calls.log')!r})
+with open(calls_log, "a", encoding="utf-8") as fh:
+    fh.write(model + "\\n")
+prompt = args[-1]
+cid = "Candidate-" + prompt.split("Candidate-")[1].split()[0].strip(".,:")
+if model == "mock/judge-2":
+    st = pathlib.Path({str(j2_state)!r})
+    cnt = int(st.read_text(encoding="utf-8")) + 1 if st.exists() else 1
+    st.write_text(str(cnt), encoding="utf-8")
+    if cnt <= 2:
+        print("judge-2 transient error", file=sys.stderr)
+        sys.exit(1)
+out = {{
+    "candidate_id": cid,
+    "criteria": [
+        {{"item_id": "r-fin-1", "met": True, "evidence": "Found 1200"}},
+        {{"item_id": "r-fin-2", "met": False, "evidence": "Currency ok"}},
+    ],
+    "strengths": ["accurate"],
+    "weaknesses": [],
+    "overall_comment": "solid",
+}}
+print(json.dumps({{"type": "yield", "data": out, "cost_usd": 0.02}}))
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    mock_omp.chmod(mock_omp.stat().st_mode | stat.S_IEXEC)
+
+    # First run: j2 fails twice (initial + 1 retry) -> suite weighted_total MUST be None
+    j_ctx = AdapterContext(
+        config=cfg,
+        output_dir=trial_dir,
+        references_root=ref_root,
+        evals_dir=tmp_path / "evals",
+        omp_bin=str(mock_omp),
+        concurrency=2,
+        sandbox=NoopSandbox(),
+    )
+
+    res_j1 = await adapter.judge_matrix([eval_cfg], cfg.models, j_ctx)
+    _, _, suite_j1, _ = res_j1[0]
+    assert suite_j1.weighted_total is None
+    assert "failed judge" in (suite_j1.error or "")
+
+    # task-mfg-002 short-circuited without calling omp (0.0 score)
+    t2_judge = json.loads(
+        (
+            trial_dir / "m1" / "gdpval" / "tasks" / "task-mfg-002" / ".fair-eval" / "judge.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert t2_judge["weighted_total"] == 0.0
+    assert t2_judge["skip_reason"] == "no_deliverable"
+
+    # Second run: j1 is cached, only j2 re-runs!
+    calls_before = (tmp_path / "judge_calls.log").read_text(encoding="utf-8").splitlines()
+    res_j2 = await adapter.judge_matrix([eval_cfg], cfg.models, j_ctx)
+    _, _, suite_j2, skipped_j2 = res_j2[0]
+    assert skipped_j2 is False
+    assert suite_j2.weighted_total == 50.0  # (100.0 + 0.0) / 2
+    assert suite_j2.error is None
+    assert suite_j2.suite_summary["zero_deliverable_tasks"] == 1
+    assert suite_j2.suite_summary["by_sector"]["Finance and Insurance"]["mean_score"] == 100.0
+    assert suite_j2.suite_summary["by_sector"]["Manufacturing"]["mean_score"] == 0.0
+
+    calls_after = (tmp_path / "judge_calls.log").read_text(encoding="utf-8").splitlines()
+    new_calls = calls_after[len(calls_before) :]
+    assert new_calls == ["mock/judge-2"]
+
+    # Third run (fully cached, including no_deliverable task): zero omp calls and all_tasks_skipped == True
+    res_j3 = await adapter.judge_matrix([eval_cfg], cfg.models, j_ctx)
+    _, _, suite_j3, skipped_j3 = res_j3[0]
+    assert skipped_j3 is True
+    assert suite_j3.weighted_total == 50.0
+    assert (tmp_path / "judge_calls.log").read_text(encoding="utf-8").splitlines() == calls_after
+
+    # Toggling include_gold_deliverables invalidates per-judge cache
+    eval_cfg_no_gold = eval_cfg.model_copy(
+        update={"gdpval": eval_cfg.gdpval.model_copy(update={"include_gold_deliverables": False})}
+    )
+    await adapter.judge_matrix([eval_cfg_no_gold], cfg.models, j_ctx)
+    calls_after_toggle = (tmp_path / "judge_calls.log").read_text(encoding="utf-8").splitlines()
+    assert len(calls_after_toggle) > len(calls_after)
+

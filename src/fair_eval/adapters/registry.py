@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from fair_eval.adapters.base import EvalAdapter
+from fair_eval.adapters.gdpval import GdpvalAdapter
 from fair_eval.adapters.omp_html import OmpHtmlAdapter
 
 _ADAPTERS: dict[str, EvalAdapter] = {}
@@ -25,3 +26,4 @@ def list_adapters() -> list[str]:
 
 
 register_adapter(OmpHtmlAdapter())
+register_adapter(GdpvalAdapter())
