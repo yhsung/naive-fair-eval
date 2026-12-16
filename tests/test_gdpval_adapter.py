@@ -592,6 +592,10 @@ def test_stage_gdpval_blind_bundle_redacts_model_and_caps_images(tmp_path: Path)
     (refs_task_dir / "gold" / "extracted").mkdir(parents=True)
     (refs_task_dir / "gold" / "renders").mkdir(parents=True)
     (refs_task_dir / "inputs" / "in.extracted.md").write_text("Input ref", encoding="utf-8")
+    (refs_task_dir / "inputs" / "meta.json").write_text(
+        json.dumps({"task_id": "t1", "commit_sha": "abc", "extracted_files": ["in.extracted.md"]}),
+        encoding="utf-8",
+    )
     (refs_task_dir / "gold" / "extracted" / "g.extracted.md").write_text("Gold txt", encoding="utf-8")
     for idx in range(1, 7):
         (refs_task_dir / "gold" / "renders" / f"g-p{idx:02d}.png").write_bytes(b"PNG")
@@ -642,9 +646,29 @@ def test_stage_gdpval_blind_bundle_redacts_model_and_caps_images(tmp_path: Path)
     assert len(attached) == 12
     assert "secret-model-x" not in prompt
     assert "rubric_json" in prompt or "criterion" in prompt.lower()
+    assert "`references/inputs/`:" in prompt
+    assert (staging / "references" / "inputs" / "in.extracted.md").is_file()
+    assert not (staging / "references" / "inputs" / "meta.json").exists()
     summary_txt = (staging / "verify_summary.json").read_text(encoding="utf-8")
     assert "secret-model-x" not in summary_txt
     assert str(task_dir) not in summary_txt
+
+    # Task with only inputs/meta.json (no actual reference files) must not copy meta.json or claim has_inputs
+    (refs_task_dir / "inputs" / "in.extracted.md").unlink()
+    staging_only_meta = tmp_path / "staging-only-meta"
+    staging_only_meta.mkdir()
+    _, prompt_only_meta = stage_gdpval_blind_bundle(
+        task=task,
+        task_dir=task_dir,
+        verify_res=verify_res,
+        references_task_dir=refs_task_dir,
+        staging_dir=staging_only_meta,
+        candidate_id="Candidate-deadbeef",
+        gdpval_cfg=GdpvalConfig(candidate_image_cap=8, gold_image_cap=4),
+        model_slug="secret-model-x",
+    )
+    assert not (staging_only_meta / "references" / "inputs" / "meta.json").exists()
+    assert "`references/inputs/`:" not in prompt_only_meta
 
 
 async def test_gdpval_verify_judge_short_circuit_cache_and_all_or_nothing(
@@ -853,4 +877,27 @@ sys.exit(0)
     await adapter.judge_matrix([eval_cfg_no_gold], cfg.models, j_ctx)
     calls_after_toggle = (tmp_path / "judge_calls.log").read_text(encoding="utf-8").splitlines()
     assert len(calls_after_toggle) > len(calls_after)
+
+
+@pytest.mark.parametrize("bad_met", ["false", "true", "no", 1, 0, None])
+def test_parse_gdpval_verdicts_rejects_non_boolean_met(bad_met: object):
+    from fair_eval.adapters.gdpval import GdpvalRubricItem, _parse_gdpval_verdicts
+
+    rubric_map = {"i1": GdpvalRubricItem(item_id="i1", score=2.0, criterion="Accuracy")}
+    payload = {
+        "candidate_id": "Candidate-1234",
+        "criteria": [{"item_id": "i1", "met": bad_met, "evidence": "e"}],
+    }
+    with pytest.raises(TypeError, match="Expected boolean 'met'"):
+        _parse_gdpval_verdicts(payload, rubric_map)
+
+    valid_payload = {
+        "candidate_id": "Candidate-1234",
+        "criteria": [{"item_id": "i1", "met": False, "evidence": "missing"}],
+    }
+    verdicts = _parse_gdpval_verdicts(valid_payload, rubric_map)
+    assert len(verdicts) == 1
+    assert verdicts[0].met is False
+    assert verdicts[0].score_weight == 2.0
+
 

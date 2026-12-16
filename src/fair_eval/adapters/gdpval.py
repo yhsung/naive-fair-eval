@@ -682,6 +682,35 @@ def compute_gdpval_score(
     return round((clamped / max_positive_points) * 100.0, 2)
 
 
+def _parse_gdpval_verdicts(
+    payload: dict[str, Any],
+    rubric_map: dict[str, GdpvalRubricItem],
+) -> list[GdpvalCriterionVerdict]:
+    """Validate and extract per-criterion verdicts without coercing non-boolean `met`."""
+    raw_criteria = payload.get("criteria")
+    if not isinstance(raw_criteria, list):
+        raise TypeError("Judge payload 'criteria' must be a list")
+    verdicts: list[GdpvalCriterionVerdict] = []
+    for c in raw_criteria:
+        if not isinstance(c, dict):
+            raise TypeError(f"Criterion entry must be an object, got {type(c).__name__}")
+        item_id = str(c["item_id"])
+        raw_met = c["met"]
+        if not isinstance(raw_met, bool):
+            raise TypeError(
+                f"Expected boolean 'met' for criterion {item_id!r}, got {raw_met!r}"
+            )
+        verdicts.append(
+            GdpvalCriterionVerdict(
+                item_id=item_id,
+                score_weight=rubric_map[item_id].score,
+                met=raw_met,
+                evidence=str(c["evidence"]),
+            )
+        )
+    return verdicts
+
+
 def _redact_text(text: str, *, task_dir: Path, model_slug: str) -> str:
     redacted = text
     for needle, repl in (
@@ -787,6 +816,8 @@ def stage_gdpval_blind_bundle(
     if inputs_src_dir.is_dir():
         for src in sorted(inputs_src_dir.iterdir()):
             if src.is_file() and not src.is_symlink():
+                if src.name == "meta.json":
+                    continue
                 has_inputs = True
                 shutil.copy2(src, refs_inputs_dst / src.name)
 
@@ -1826,15 +1857,7 @@ class GdpvalAdapter:
                         payload = extract_judge_payload(
                             stdout_text, stdout_text, list_key="criteria"
                         )
-                        verdicts = [
-                            GdpvalCriterionVerdict(
-                                item_id=str(c["item_id"]),
-                                score_weight=rubric_map[str(c["item_id"])].score,
-                                met=bool(c["met"]),
-                                evidence=str(c["evidence"]),
-                            )
-                            for c in (payload.get("criteria") or [])
-                        ]
+                        verdicts = _parse_gdpval_verdicts(payload, rubric_map)
                         weighted = compute_gdpval_score(verdicts, task.rubric_items)
                         result = SingleJudgeResult(
                             judge_slug=judge_slug,
