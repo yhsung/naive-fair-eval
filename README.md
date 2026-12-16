@@ -73,7 +73,7 @@ Common subcommand options (pass after the subcommand, e.g., `fair-eval all --mod
 - `--omp-bin PATH` (default: `omp`; `validate`, `run`, `judge`, `all`)
 - `--concurrency N` (overrides `defaults.concurrency` / `defaults.judge_concurrency`; `run`, `judge`, `all`)
 - `--no-sandbox` (disables OS-level Seatbelt sandbox; `validate`, `run`, `judge`, `all`)
-- `--subset NAME`, `--tasks ID1,ID2`, `--sectors SEC1,SEC2` (suite task selection for `kind: "gdpval"`; `prepare`, `run`, `verify`, `judge`, `report`, `all`)
+- `--subset NAME`, `--tasks ID1,ID2`, `--sectors SEC1,SEC2` (suite task selection for `kind: "gdpval"`; `prepare`, `run`, `verify`, `judge`, `all`; `report` reflects the judged selection)
 
 ### Running Individual Stages
 
@@ -354,7 +354,7 @@ uv run ruff check src tests
 
 ### Subset & Task Filtering
 
-By default `evals/gdpval/eval.yaml` runs `stratified-18` (9 sectors × 2 tasks = 18 tasks). Override selection on `prepare`, `run`, `verify`, `judge`, `report`, or `all`:
+By default `evals/gdpval/eval.yaml` runs `stratified-18` (9 sectors × 2 tasks = 18 tasks). Override selection on `prepare`, `run`, `verify`, `judge`, or `all` (while `report` reflects the judged selection):
 
 ```bash
 # Default stratified-18 subset

@@ -613,7 +613,9 @@ def test_stage_gdpval_blind_bundle_redacts_model_and_caps_images(tmp_path: Path)
         verified_at="2026-12-16T10:00:00+08:00",
         found_deliverable_count=1,
         passed=True,
-        summary_errors=[f"Checked {task_dir}/deliverables/out.xlsx for secret-model-x"],
+        summary_errors=[
+            f"Checked {task_dir}/deliverables/out.xlsx for secret-model-x; 0/2 tasks passed"
+        ],
         files=[
             FileInspectResult(
                 rel_path="deliverables/out.xlsx",
@@ -621,6 +623,9 @@ def test_stage_gdpval_blind_bundle_redacts_model_and_caps_images(tmp_path: Path)
                 size_bytes=4,
                 is_primary=True,
                 extracted_rel_path=".fair-eval/extracted/out.extracted.md",
+                errors=[
+                    f"tasks.csv warning in {task_dir.parent.parent}/meta for secret-model-x"
+                ],
                 render_paths=[r.rel_path for r in cand_renders],
             )
         ],
@@ -651,8 +656,14 @@ def test_stage_gdpval_blind_bundle_redacts_model_and_caps_images(tmp_path: Path)
     assert (staging / "references" / "inputs" / "in.extracted.md").is_file()
     assert not (staging / "references" / "inputs" / "meta.json").exists()
     summary_txt = (staging / "verify_summary.json").read_text(encoding="utf-8")
+    summary_data = json.loads(summary_txt)
     assert "secret-model-x" not in summary_txt
     assert str(task_dir) not in summary_txt
+    assert str(task_dir.parent.parent) not in summary_txt
+    assert "0/2 tasks passed" in summary_data["summary_errors"][0]
+    assert "[REDACTED_MODEL]" in summary_data["summary_errors"][0]
+    assert "tasks.csv warning" in summary_data["files"][0]["errors"][0]
+    assert "[REDACTED_MODEL]" in summary_data["files"][0]["errors"][0]
 
     # Task with only inputs/meta.json (no actual reference files) must not copy meta.json or claim has_inputs
     (refs_task_dir / "inputs" / "in.extracted.md").unlink()
@@ -1198,4 +1209,228 @@ sys.exit(0)
     assert (out_dir / "001" / "_reports" / "leaderboard.md").exists()
     assert (out_dir / "001" / "_reports" / "report.html").exists()
 
+
+async def test_gdpval_prepare_nested_html_reference_and_gold_without_404(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from fair_eval.adapters.gdpval import GdpvalAdapter
+
+    snap_dir = tmp_path / "hf-html-snap"
+    (snap_dir / "data").mkdir(parents=True)
+    (snap_dir / "reference_files" / "t1").mkdir(parents=True)
+    (snap_dir / "deliverable_files" / "nested").mkdir(parents=True)
+
+    (snap_dir / "reference_files" / "t1" / "brief.html").write_text(
+        "<!doctype html><html><head><title>Nested Reference Brief</title></head>"
+        "<body><h1>Reference Revenue 4200</h1></body></html>",
+        encoding="utf-8",
+    )
+    (snap_dir / "deliverable_files" / "nested" / "gold_report.html").write_text(
+        "<!doctype html><html><head><title>Nested Gold Deliverable</title></head>"
+        "<body><h1>Gold Summary 9900</h1></body></html>",
+        encoding="utf-8",
+    )
+    table = pa.Table.from_pylist(
+        [
+            {
+                "task_id": "task-html-001",
+                "sector": "Information",
+                "occupation": "Software Developers",
+                "prompt": "Build report.",
+                "reference_files": ["reference_files/t1/brief.html"],
+                "deliverable_files": ["deliverable_files/nested/gold_report.html"],
+                "rubric_pretty": "[+1] Good",
+                "rubric_json": json.dumps(
+                    [{"rubric_item_id": "r1", "score": 1, "criterion": "Good"}]
+                ),
+            }
+        ]
+    )
+    pq.write_table(table, snap_dir / "data" / "train.parquet")
+
+    venv_dir = tmp_path / "cand-venv"
+    (venv_dir / "bin").mkdir(parents=True)
+    (venv_dir / "bin" / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    (venv_dir / ".fair-eval-venv.json").write_text(
+        json.dumps(
+            {
+                "packages": [
+                    "openpyxl",
+                    "python-docx",
+                    "python-pptx",
+                    "pypdf",
+                    "reportlab",
+                    "pandas",
+                    "matplotlib",
+                    "pillow",
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    evals_dir = tmp_path / "evals" / "gdpval"
+    evals_dir.mkdir(parents=True)
+    eval_cfg = EvalConfig(
+        kind="gdpval",
+        slug="gdpval",
+        title="GDPval",
+        tools=["read"],
+        gdpval=GdpvalConfig(
+            default_subset="full",
+            include_gold_deliverables=True,
+            candidate_venv_dir=str(venv_dir),
+        ),
+        eval_dir=evals_dir,
+    )
+    cfg = BenchmarkConfig(
+        judge=JudgeConfig(model="mock/judge"),
+        models=[ModelSpec(slug="m1", model="mock/m1")],
+    )
+    ref_root = tmp_path / "output"
+    prep_ctx = AdapterContext(
+        config=cfg,
+        output_dir=ref_root,
+        references_root=ref_root,
+        evals_dir=tmp_path / "evals",
+    )
+
+    monkeypatch.setattr(
+        "fair_eval.adapters.gdpval._snapshot_download",
+        lambda **kwargs: str(snap_dir),
+    )
+
+    await GdpvalAdapter().prepare(eval_cfg, prep_ctx)
+
+    inputs_md = (
+        ref_root
+        / "_references"
+        / "gdpval"
+        / "task-html-001"
+        / "inputs"
+        / "reference_files__t1__brief.html.extracted.md"
+    ).read_text(encoding="utf-8")
+    assert "Nested Reference Brief" in inputs_md
+    assert "Reference Revenue 4200" in inputs_md
+    assert "404" not in inputs_md
+    assert "Error response" not in inputs_md
+
+    gold_md = (
+        ref_root
+        / "_references"
+        / "gdpval"
+        / "task-html-001"
+        / "gold"
+        / "extracted"
+        / "deliverable_files__nested__gold_report.html.extracted.md"
+    ).read_text(encoding="utf-8")
+    assert "Nested Gold Deliverable" in gold_md
+    assert "Gold Summary 9900" in gold_md
+    assert "404" not in gold_md
+    assert "Error response" not in gold_md
+    assert (
+        ref_root
+        / "_references"
+        / "gdpval"
+        / "task-html-001"
+        / "gold"
+        / "renders"
+        / "deliverable_files__nested__gold_report.html-p01.png"
+    ).is_file()
+
+
+async def test_gdpval_verify_matrix_handles_corrupt_run_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from fair_eval.adapters.gdpval import GdpvalAdapter
+
+    snap_dir = _create_mock_hf_snapshot(tmp_path / "hf-snap")
+    venv_dir = tmp_path / "cand-venv"
+    (venv_dir / "bin").mkdir(parents=True)
+    (venv_dir / "bin" / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    (venv_dir / ".fair-eval-venv.json").write_text(
+        json.dumps(
+            {
+                "packages": [
+                    "openpyxl",
+                    "python-docx",
+                    "python-pptx",
+                    "pypdf",
+                    "reportlab",
+                    "pandas",
+                    "matplotlib",
+                    "pillow",
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    evals_dir = tmp_path / "evals" / "gdpval"
+    evals_dir.mkdir(parents=True)
+    eval_cfg = EvalConfig(
+        kind="gdpval",
+        slug="gdpval",
+        title="GDPval",
+        tools=["read", "write"],
+        gdpval=GdpvalConfig(
+            default_subset="full",
+            include_gold_deliverables=False,
+            candidate_venv_dir=str(venv_dir),
+        ),
+        eval_dir=evals_dir,
+    )
+    cfg = BenchmarkConfig(
+        judge=JudgeConfig(model="mock/judge"),
+        models=[ModelSpec(slug="m1", model="mock/m1")],
+    )
+    ref_root = tmp_path / "output"
+    trial_dir = ref_root / "001"
+    monkeypatch.setattr(
+        "fair_eval.adapters.gdpval._snapshot_download",
+        lambda **kwargs: str(snap_dir),
+    )
+    adapter = GdpvalAdapter()
+    await adapter.prepare(
+        eval_cfg,
+        AdapterContext(
+            config=cfg,
+            output_dir=ref_root,
+            references_root=ref_root,
+            evals_dir=tmp_path / "evals",
+        ),
+    )
+
+    t1_dir = trial_dir / "m1" / "gdpval" / "tasks" / "task-fin-001"
+    (t1_dir / ".fair-eval").mkdir(parents=True)
+    (t1_dir / ".fair-eval" / "run.json").write_text(
+        json.dumps({"status": "ok"}),
+        encoding="utf-8",
+    )
+    (t1_dir / "deliverables").mkdir(parents=True)
+    (t1_dir / "deliverables" / "report.txt").write_text("Q1 revenue 1200", encoding="utf-8")
+
+    t2_meta = trial_dir / "m1" / "gdpval" / "tasks" / "task-mfg-002" / ".fair-eval"
+    t2_meta.mkdir(parents=True)
+    (t2_meta / "run.json").write_text("{corrupt-json", encoding="utf-8")
+
+    ver_res = await adapter.verify_matrix(
+        [eval_cfg],
+        cfg.models,
+        AdapterContext(
+            config=cfg,
+            output_dir=trial_dir,
+            references_root=ref_root,
+            evals_dir=tmp_path / "evals",
+        ),
+    )
+    assert len(ver_res) == 1
+    _, _, suite_ver, all_cached = ver_res[0]
+    assert all_cached is False
+    assert suite_ver.passed is False
+    assert suite_ver.skipped is False
+    assert suite_ver.suite_verify["passed_tasks"] == 1
+    assert suite_ver.suite_verify["task_count"] == 2
+    assert any("task-mfg-002" in err and "run.json" in err for err in suite_ver.summary_errors)
+    assert (t1_dir / ".fair-eval" / "verify.json").is_file()
 

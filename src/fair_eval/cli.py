@@ -511,7 +511,11 @@ def report(
     with _cli_error_guard():
         cfg, sel_models, sel_evals = _load_selected(config, evals_dir, models, evals)
         task_filter = _build_task_filter(subset, tasks, sectors)
-        _warn_unused_task_filter(sel_evals, task_filter)
+        if not task_filter.is_empty:
+            console.print(
+                "[yellow]Warning:[/yellow] `fair-eval report` aggregates existing judged trial "
+                "artifacts and ignores --subset/--tasks/--sectors."
+            )
         trial_id, trial_dir = resolve_trial_dir(output_dir, trial, create_new=False)
         summary_p, md_p, html_p = generate_reports(
             cfg, sel_evals, trial_dir, models=sel_models, trial_id=trial_id

@@ -347,5 +347,74 @@ rubric:
     assert "Warning:" in res.output
 
 
+def test_cli_report_warns_when_task_filter_used_with_gdpval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from typer.testing import CliRunner
+
+    from fair_eval.cli import app
+
+    cfg_path = tmp_path / "models.yaml"
+    cfg_path.write_text(
+        """
+judge:
+  model: "mock/judge"
+models:
+  - slug: "m1"
+    model: "mock/m1"
+""",
+        encoding="utf-8",
+    )
+    evals_dir = tmp_path / "evals"
+    gdp_dir = evals_dir / "gdpval"
+    gdp_dir.mkdir(parents=True)
+    (gdp_dir / "eval.yaml").write_text(
+        """
+kind: "gdpval"
+slug: "gdpval"
+title: "GDPval"
+tools: ["read", "write"]
+""",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "output"
+    trial_dir = out_dir / "001"
+    trial_dir.mkdir(parents=True)
+    reports_dir = trial_dir / "_reports"
+    reports_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(
+        "fair_eval.cli.generate_reports",
+        lambda *a, **kw: (
+            reports_dir / "summary.json",
+            reports_dir / "leaderboard.md",
+            reports_dir / "report.html",
+        ),
+    )
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "report",
+            "--config",
+            str(cfg_path),
+            "--evals-dir",
+            str(evals_dir),
+            "--output-dir",
+            str(out_dir),
+            "--evals",
+            "gdpval",
+            "--subset",
+            "full",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    normalized = " ".join(res.output.split())
+    assert "Warning:" in normalized
+    assert "--subset/--tasks/--sectors" in normalized
+    assert "ignores" in normalized
+
+
 async def _async_return(val):
     return val

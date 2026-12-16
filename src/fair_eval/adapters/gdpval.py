@@ -54,7 +54,6 @@ from fair_eval.judge import (
     JudgeResult,
     SingleJudgeResult,
     _kill_process_group,
-    _sanitize_error_strings,
     build_judge_command,
     extract_judge_payload,
 )
@@ -711,15 +710,42 @@ def _parse_gdpval_verdicts(
     return verdicts
 
 
-def _redact_text(text: str, *, task_dir: Path, model_slug: str) -> str:
-    redacted = text
-    for needle, repl in (
+def _redact_text(
+    text: str,
+    *,
+    task_dir: Path,
+    model_slug: str,
+    suite_dir: Path | None = None,
+) -> str:
+    eff_suite = (
+        suite_dir
+        if suite_dir is not None
+        else (task_dir.parent.parent if task_dir.parent.name == "tasks" else None)
+    )
+    candidates: list[tuple[str, str]] = [
         (str(task_dir.resolve()), "[REDACTED_PATH]"),
         (str(task_dir), "[REDACTED_PATH]"),
-        (model_slug, "[REDACTED_MODEL]"),
-    ):
-        if needle:
-            redacted = redacted.replace(needle, repl)
+    ]
+    if eff_suite is not None:
+        candidates.extend(
+            [
+                (str(eff_suite.resolve()), "[REDACTED_PATH]"),
+                (str(eff_suite), "[REDACTED_PATH]"),
+            ]
+        )
+    candidates.append((model_slug, "[REDACTED_MODEL]"))
+
+    redactions: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for needle, repl in candidates:
+        if needle and needle not in seen:
+            seen.add(needle)
+            redactions.append((needle, repl))
+    redactions.sort(key=lambda item: len(item[0]), reverse=True)
+
+    redacted = text
+    for needle, repl in redactions:
+        redacted = redacted.replace(needle, repl)
     return redacted
 
 
@@ -769,6 +795,7 @@ def stage_gdpval_blind_bundle(
             if len(attached_images) < gdpval_cfg.candidate_image_cap:
                 attached_images.append(rel_anon)
 
+    suite_dir = task_dir.parent.parent if task_dir.parent.name == "tasks" else None
     sanitized_files: list[dict[str, Any]] = []
     for f_res in verify_res.files:
         sanitized_files.append(
@@ -787,8 +814,8 @@ def stage_gdpval_blind_bundle(
                 "dimensions": f_res.dimensions,
                 "formula_errors": f_res.formula_errors,
                 "errors": [
-                    _redact_text(e, task_dir=task_dir, model_slug=model_slug)
-                    for e in _sanitize_error_strings(f_res.errors, task_dir)
+                    _redact_text(e, task_dir=task_dir, suite_dir=suite_dir, model_slug=model_slug)
+                    for e in f_res.errors
                 ],
                 "fatal": f_res.fatal,
                 "renders": [anon_render_map[p] for p in f_res.render_paths if p in anon_render_map],
@@ -804,8 +831,8 @@ def stage_gdpval_blind_bundle(
             "found_deliverable_count": verify_res.found_deliverable_count,
             "passed": verify_res.passed,
             "summary_errors": [
-                _redact_text(e, task_dir=task_dir, model_slug=model_slug)
-                for e in _sanitize_error_strings(verify_res.summary_errors, task_dir)
+                _redact_text(e, task_dir=task_dir, suite_dir=suite_dir, model_slug=model_slug)
+                for e in verify_res.summary_errors
             ],
             "files": sanitized_files,
         },
@@ -1273,6 +1300,7 @@ class GdpvalAdapter:
                             True,
                             inputs_dir,
                             in_renders_tmp,
+                            root_dir=snapshot_root,
                             extracted_rel_prefix="inputs",
                             renders_rel_prefix="renders",
                             max_rendered_pages=gdp_cfg.max_rendered_pages_per_file,
@@ -1332,6 +1360,7 @@ class GdpvalAdapter:
                     True,
                     gold_extracted_dir,
                     gold_renders_dir,
+                    root_dir=snapshot_root,
                     extracted_rel_prefix="extracted",
                     renders_rel_prefix="renders",
                     max_rendered_pages=gdp_cfg.max_rendered_pages_per_file,
@@ -1687,7 +1716,27 @@ class GdpvalAdapter:
                         )
                         continue
 
-                    run_data = json.loads(run_json_path.read_text(encoding="utf-8"))
+                    run_parse_error: str | None = None
+                    try:
+                        run_data = json.loads(run_json_path.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        run_parse_error = f"Invalid run.json: {exc}"
+                    else:
+                        if not isinstance(run_data, dict):
+                            run_parse_error = (
+                                f"Invalid run.json: expected JSON object, got {type(run_data).__name__}"
+                            )
+                    if run_parse_error is not None:
+                        all_cached = False
+                        verify_json_path.unlink(missing_ok=True)
+                        task_verifies[task.task_id] = TaskVerifyResult(
+                            verified_at=_now_iso(),
+                            found_deliverable_count=0,
+                            passed=False,
+                            skipped=False,
+                            summary_errors=[run_parse_error],
+                        )
+                        continue
                     run_status = str(run_data.get("status", "error"))
 
                     if (
