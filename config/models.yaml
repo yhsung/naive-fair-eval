@@ -5,9 +5,9 @@ defaults:
   thinking: null
 
 judge:
-  model: "muse-spark-1.3-contributor"
+  model: "opencode-go/subq-savant-1.4-free"
   thinking: "high"
-  max_time: "5m"
+  max_time: "15m"
   max_cost: 10.0
 
 models:
@@ -19,14 +19,6 @@ models:
     model: "opencode-go/iceman-contributor-free"
     thinking: "high"
     description: "Iceman Contributor Free (High reasoning effort)"
-  - slug: "muse-ember-1.1-free-low"
-    model: "opencode-go/muse-ember-1.1-free"
-    thinking: "low"
-    description: "Muse Ember 1.1 Free (Low reasoning effort)"
-  - slug: "muse-ember-1.1-free-high"
-    model: "opencode-go/muse-ember-1.1-free"
-    thinking: "high"
-    description: "Muse Ember 1.1 Free (High reasoning effort)"
   - slug: "subq-savant-1.4-free-low"
     model: "opencode-go/subq-savant-1.4-free"
     thinking: "low"
