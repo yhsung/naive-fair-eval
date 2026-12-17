@@ -222,6 +222,42 @@ def test_stage_reference_files_physical_copy_and_collision_prefix(tmp_path: Path
         assert f"reference_files/{name}" in hashes
 
 
+def test_stage_reference_files_accepts_hf_cache_symlinks_and_rejects_escape(tmp_path: Path):
+    from fair_eval.adapters.gdpval import (
+        load_or_build_manifest,
+        stage_gdpval_reference_files,
+    )
+
+    dataset_root = tmp_path / "hf" / "datasets--openai--gdpval"
+    snap_dir = _create_mock_hf_snapshot(dataset_root / "snapshots" / "rev123")
+    blobs_dir = dataset_root / "blobs"
+    blobs_dir.mkdir(parents=True)
+    original = snap_dir / "reference_files" / "t1" / "input.xlsx"
+    blob = blobs_dir / "input-blob.xlsx"
+    original.rename(blob)
+    original.symlink_to(blob)
+
+    eval_cfg = EvalConfig(kind="gdpval", slug="gdpval", title="GDPval", tools=["read"])
+    manifest = load_or_build_manifest(
+        eval_cfg, tmp_path / "out", download_fn=lambda **_: str(snap_dir)
+    )
+    fin_task = next(t for t in manifest.tasks if t.task_id == "task-fin-001")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    staged, _ = stage_gdpval_reference_files(fin_task, snap_dir, work_dir)
+    assert (work_dir / "reference_files" / staged[0]).read_bytes() == blob.read_bytes()
+
+    outside = tmp_path / "outside.xlsx"
+    outside.write_bytes(blob.read_bytes())
+    escaping = snap_dir / "reference_files" / "t1_extra" / "input.xlsx"
+    escaping.unlink()
+    escaping.symlink_to(outside)
+    fin_task.reference_files = ["reference_files/t1_extra/input.xlsx"]
+    with pytest.raises(ValueError, match="escapes allowed root"):
+        stage_gdpval_reference_files(fin_task, snap_dir, work_dir)
+
+
 async def test_gdpval_run_matrix_excludes_unmodified_refs_and_resumes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

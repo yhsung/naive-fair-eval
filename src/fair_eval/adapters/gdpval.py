@@ -201,6 +201,24 @@ def _extract_commit_sha(snapshot_root: Path) -> str:
     return hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
 
 
+def _resolve_snapshot_file(snapshot_root: Path, rel: str | Path) -> Path:
+    """Resolve a dataset-relative path, tolerating HF cache symlinks into its blob store."""
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(f"Unsafe snapshot path: {rel!r}")
+    lexical = snapshot_root.joinpath(*rel_path.parts)
+    resolved = lexical.resolve()
+    # HF hub caches store snapshot entries as symlinks into <dataset>/blobs/.
+    cache_root = (
+        snapshot_root.parent.parent
+        if snapshot_root.parent.name == "snapshots"
+        else snapshot_root
+    )
+    if resolved != cache_root and cache_root not in resolved.parents:
+        raise ValueError(f"Path {resolved} escapes allowed root {cache_root}")
+    return resolved
+
+
 def load_or_build_manifest(
     eval_cfg: EvalConfig,
     references_root: Path,
@@ -423,7 +441,7 @@ def stage_gdpval_reference_files(
     used_names: set[str] = set()
 
     for idx, rel in enumerate(task.reference_files, start=1):
-        src = ensure_within_dir(snapshot_root / rel, snapshot_root)
+        src = _resolve_snapshot_file(snapshot_root, rel)
         if not src.is_file():
             raise FileNotFoundError(f"Missing reference file in snapshot: {src}")
         safe_base = Path(rel).name
@@ -1290,7 +1308,7 @@ class GdpvalAdapter:
                 with tempfile.TemporaryDirectory(prefix="fair-eval-gdp-in-") as tmp_in:
                     in_renders_tmp = Path(tmp_in) / "renders"
                     for rel_str in task.reference_files:
-                        src = ensure_within_dir(snapshot_root / rel_str, snapshot_root)
+                        src = _resolve_snapshot_file(snapshot_root, rel_str)
                         if not src.is_file():
                             warnings.append(f"{task.task_id}: missing reference file {rel_str}")
                             continue
@@ -1350,7 +1368,7 @@ class GdpvalAdapter:
             extracted_rel_list: list[str] = []
             render_rel_list: list[str] = []
             for rel_str in task.deliverable_files:
-                src = ensure_within_dir(snapshot_root / rel_str, snapshot_root)
+                src = _resolve_snapshot_file(snapshot_root, rel_str)
                 if not src.is_file():
                     warnings.append(f"{task.task_id}: missing gold deliverable {rel_str}")
                     continue
