@@ -208,14 +208,19 @@ def _resolve_snapshot_file(snapshot_root: Path, rel: str | Path) -> Path:
         raise ValueError(f"Unsafe snapshot path: {rel!r}")
     lexical = snapshot_root.joinpath(*rel_path.parts)
     resolved = lexical.resolve()
-    # HF hub caches store snapshot entries as symlinks into <dataset>/blobs/.
+    # HF hub caches store snapshot entries as symlinks into <dataset>/blobs/,
+    # and newer layouts may use the shared <hub>/blobs/ store instead.
     cache_root = (
         snapshot_root.parent.parent
         if snapshot_root.parent.name == "snapshots"
         else snapshot_root
     )
-    if resolved != cache_root and cache_root not in resolved.parents:
-        raise ValueError(f"Path {resolved} escapes allowed root {cache_root}")
+    allowed_roots = [cache_root]
+    shared_blobs = cache_root.parent / "blobs"
+    if shared_blobs.is_dir():
+        allowed_roots.append(shared_blobs)
+    if not any(root == resolved or root in resolved.parents for root in allowed_roots):
+        raise ValueError(f"Path {resolved} escapes allowed roots {allowed_roots}")
     return resolved
 
 
